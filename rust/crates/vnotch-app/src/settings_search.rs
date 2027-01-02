@@ -4,6 +4,7 @@ use super::{
 };
 use crate::settings_editor::Editor;
 use crate::settings_view::CONTENT_END;
+use crate::tray_hotkey::Shortcut;
 use std::borrow::Cow;
 use std::sync::Arc;
 use vnotch_core::i18n::LocaleService;
@@ -418,13 +419,14 @@ pub(in crate::settings_view) fn badge_for_action(action: Action) -> Option<&'sta
             (Control::UsageChoices(flag, _), Action::Choose(field, _)) => {
                 std::ptr::fn_addr_eq(flag.write, field)
             }
-            (Control::Select(a), Action::Dropdown(b)) => a == b,
+            (Control::Select(a), Action::Dropdown(b) | Action::Select(b, _)) => a == b,
+            (Control::Input(Entry::Hotkey(a)), Action::Record(b)) => a == b,
             (Control::Input(a), Action::Focus(b)) => a == b,
             (Control::Color(a), Action::Swatch(b, _)) => a == b,
             (Control::Canvas, Action::Canvas)
             | (Control::UltimateGpu, Action::UltimateGpu)
             | (Control::Tabs, Action::Tab(_))
-            | (Control::Skin, Action::Dropdown(Choice::Skin))
+            | (Control::Skin, Action::Dropdown(Choice::Skin) | Action::Select(Choice::Skin, _))
             | (Control::Presets, Action::Preset(_)) => true,
             _ => false,
         };
@@ -450,7 +452,7 @@ impl Item {
     )]
     fn enabled(self, data: &NotchSettings) -> bool {
         if let Control::Range(Slider::Glass(field)) = self.control {
-            return field.enabled(data);
+            return field.visible(data.liquid_glass.use_gpu_refraction) && field.enabled(data);
         }
         match self.key {
             "settings.dynamicIslandWidth" | "settings.dynamicIslandHeight" => {
@@ -513,6 +515,9 @@ impl Item {
     }
 
     fn hint(self) -> SharedText {
+        if matches!(self.control, Control::Input(Entry::Hotkey(_))) {
+            return static_text("settings.clipboardHotkey.hint");
+        }
         match self.key {
             "aiUsage.enable" => static_text("aiUsage.hint"),
             "translation.currencyEnable" => static_text("translation.currencyHint"),
@@ -994,14 +999,16 @@ fn controls(section: Section) -> Vec<(&'static str, Control)> {
             ("settings.enableSmartCrop", Toggle(flag!(enable_smart_crop))),
             ("settings.blurBrightness", Range(Slider::BlurBrightness)),
         ]),
-        Section::Behavior => items.extend([
-            ("settings.interactionSoundVolume", Range(Slider::Volume)),
-            ("settings.expandDelay", Range(Slider::Hover)),
-            ("settings.idleAutoHideDelay", Range(Slider::IdleDelay)),
-            ("settings.autoDismissNotify", Toggle(flag!(auto_dismiss_notifications))),
-            ("settings.notificationDuration", Range(Slider::NotificationDuration)),
-            ("settings.clipboardHotkey", Input(Entry::ClipboardHotkey)),
-        ]),
+        Section::Behavior => {
+            items.extend([
+                ("settings.interactionSoundVolume", Range(Slider::Volume)),
+                ("settings.expandDelay", Range(Slider::Hover)),
+                ("settings.idleAutoHideDelay", Range(Slider::IdleDelay)),
+                ("settings.autoDismissNotify", Toggle(flag!(auto_dismiss_notifications))),
+                ("settings.notificationDuration", Range(Slider::NotificationDuration)),
+            ]);
+            items.extend(Shortcut::ALL.map(|kind| (kind.label(), Input(Entry::Hotkey(kind)))));
+        }
         Section::ControlCenter => {
             items.extend(CONTROL_FLAGS.map(|(key, flag)| (key, Toggle(flag))));
             items.push(("settings.controlCenter.showBatteryPercentage", Toggle(flag!(show_battery_percentage))));
@@ -1204,8 +1211,10 @@ impl Ui<'_> {
         let mut measured = Vec::with_capacity(matches.len());
         let mut extent = 34.0;
         for &item in matches {
-            let key = if matches!(item.control, Control::Input(Entry::ClipboardHotkey)) {
-                Cow::Owned(self.editor.hotkey_hint().to_owned())
+            let key = if let Control::Input(Entry::Hotkey(kind)) = item.control
+                && let Some(error) = self.editor.hotkey_error(kind)
+            {
+                static_text(error)
             } else {
                 item.hint()
             };
@@ -1430,10 +1439,10 @@ impl Ui<'_> {
                 self.text(key, 254.0, y + 31.8, width - 80.0, 14.0, TEXT)?;
                 self.switch(
                     key,
-                    self.control_right - 26.0,
+                    self.control_right - 30.0,
                     y + 30.0,
                     data.enable_spotify_canvas && data.allow_online_canvas,
-                );
+                )?;
                 self.hits
                     .push(([254.0, y + 12.0, width, 36.0], Action::Canvas));
                 self.render_lines(&row.lines, (254.0, y + 62.0), 12.0, 18.0)?;

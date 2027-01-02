@@ -569,19 +569,16 @@ impl QuotaPanel {
         })
     }
 
+    pub(super) fn pivot_y(&self) -> f64 {
+        self.top + self.height * 0.2
+    }
+
     pub(super) fn draw(&mut self, mut target: Target<'_>, pose: Pose) -> Result<()> {
-        draw_feedback(&mut target, pose, 0.0);
         let sample = |time: f64| (time * self.fps / 1000.0).floor() * 1000.0 / self.fps;
         let age = sample(pose.age);
         let exit = pose.exit_age.map(sample);
-        let left = target.origin.0 - self.width * pose.scale * 0.5 + pose.x;
-        let top = target.origin.1
-            + self.top
-            + pose.y
-            + pose.press_y
-            + self.height * 0.2 * (1.0 - pose.scale);
-        target.scale *= pose.scale;
-        target.origin = (left / pose.scale, top / pose.scale);
+        target.origin.0 += pose.x - self.width * 0.5;
+        target.origin.1 += self.top + pose.y + pose.press_y;
         let mut canvas = Canvas {
             target,
             font: &mut self.font,
@@ -628,8 +625,13 @@ impl QuotaRows<'_> {
                 } else {
                     self.spring.ease_out(time / 360.0)
                 };
-                let size = 1.75 * (0.92 + 0.08 * zoom);
-                canvas.icon((icons, *index), (14.0, row.y - 28.0), (size, 0.0, WHITE));
+                let size = 0.92 + 0.08 * zoom;
+                canvas.morph_icon(
+                    1.75,
+                    (icons, *index),
+                    (14.0, row.y - 28.0),
+                    (size, 0.0, WHITE),
+                );
                 canvas.left(
                     provider,
                     (38.0, row.y - 28.0, self.width - 38.0),
@@ -664,7 +666,7 @@ pub(super) fn banner_edges(surface: &mut RgbaImage, scale: f64, clip: Clip, rect
     }
 }
 
-fn draw_feedback(target: &mut Target<'_>, pose: Pose, top: f64) {
+pub(super) fn draw_feedback(target: &mut Target<'_>, pose: Pose, top: f64) {
     if pose.hover_surface <= 1e-4 && pose.light_opacity <= 1e-4 {
         return;
     }
@@ -926,10 +928,11 @@ impl Panel {
     ) -> (f64, [f64; 4]) {
         let y = top + (shell_height - self.height) * 0.5;
         let pivot_y = y + 0.2 * self.height;
-        let clip_y = pivot_y + (top + 12.0 - pivot_y) * pose.scale + pose.y;
-        let left = center - shell_width * pose.scale / 2.0 + pose.x;
-        let width = shell_width * pose.scale;
-        let height = (shell_height - 24.0).max(0.0) * pose.scale;
+        let (sx, sy) = crate::motion::liquid_axes(pose.scale);
+        let clip_y = pivot_y + (top + 12.0 - pivot_y) * sy + pose.y;
+        let width = shell_width * sx;
+        let left = center - width * 0.5 + pose.x;
+        let height = (shell_height - 24.0).max(0.0) * sy;
         (y, [left, clip_y, width, height])
     }
 
@@ -966,9 +969,9 @@ impl Panel {
         if let Some(logo) = &self.logo {
             draw_logo(&mut canvas.target, logo, center, (size, tilt));
         } else {
-            canvas.icon((bell_icon()?, 0), center, (1.6 * size, tilt, self.ink));
+            canvas.morph_icon(1.6, (bell_icon()?, 0), center, (size, tilt, self.ink));
         }
-        draw_text(&mut canvas, layout, pose.scale)?;
+        draw_text(&mut canvas, layout)?;
         if let Some(progress) = pose.progress {
             draw_progress(&mut canvas, layout, pose, progress);
         }
@@ -985,29 +988,24 @@ fn draw_progress(canvas: &mut Canvas<'_>, layout: &Layout, pose: Pose, progress:
     canvas.fill([2.0, top, width * progress, h], h / 2.0, [165; 3]);
 }
 
-#[allow(
-    clippy::cast_possible_truncation,
-    reason = "Spring zoom is in the range 0.96..=1.0"
-)]
-fn draw_text(canvas: &mut Canvas<'_>, layout: &Layout, zoom: f64) -> Result<()> {
+fn draw_text(canvas: &mut Canvas<'_>, layout: &Layout) -> Result<()> {
     let mut y = if layout.body.is_empty() {
         (layout.height - layout.title_height) / 2.0
     } else {
         0.0
     };
-    let em = zoom as f32;
     let time = (
         layout.width - layout.now_width / 2.0,
         y + layout.title_height / 2.0,
     );
-    canvas.label(&layout.now, time, (11.5 * em, [168, 168, 178]))?;
-    let title = (14.5 * em, WHITE);
+    canvas.label(&layout.now, time, (11.5, [168, 168, 178]))?;
+    let title = (14.5, WHITE);
     for line in &layout.title {
         draw_line(canvas, line, y + 14.806_666_667, title)?;
         y += TITLE_HEIGHT;
     }
     y += 5.0;
-    let body = (13.0 * em, [216, 216, 222]);
+    let body = (13.0, [216, 216, 222]);
     for line in &layout.body {
         draw_line(canvas, line, y + 13.376_666_667, body)?;
         y += BODY_HEIGHT;
@@ -1044,13 +1042,14 @@ fn draw_logo(
         return;
     }
     let max_dim = f64::from(logo.width().max(logo.height()));
-    let extent = 40.0 * scale * target.scale;
-    let draw_w = extent * f64::from(logo.width()) / max_dim;
-    let draw_h = extent * f64::from(logo.height()) / max_dim;
+    let (sx, sy) = crate::motion::liquid_axes(scale);
+    let extent = 40.0 * target.scale;
+    let draw_w = extent * sx * f64::from(logo.width()) / max_dim;
+    let draw_h = extent * sy * f64::from(logo.height()) / max_dim;
     let cx = (target.origin.0 + center.0) * target.scale;
     let cy = (target.origin.1 + center.1) * target.scale;
     let (sin, cos) = tilt.sin_cos();
-    let pad = extent * if tilt.abs() > 1e-6 { 0.575 } else { 0.5 };
+    let pad = (draw_w.max(draw_h)) * if tilt.abs() > 1e-6 { 0.575 } else { 0.5 };
     let start_y = pixel_bound((cy - pad).floor()).max(target.clip.top);
     let end_y = pixel_bound((cy + pad).ceil()).min(target.clip.bottom);
     let start_x = pixel_bound((cx - pad).floor()).max(target.clip.left);
@@ -1094,7 +1093,7 @@ impl Panel {
                 origin: (10.0, 10.0),
                 opacity: 1.0,
             },
-            Pose { scale: 1.0, ..pose },
+            pose,
         )?;
         self.blurred = Some(image::imageops::fast_blur(
             &buffer,
@@ -1104,7 +1103,6 @@ impl Panel {
     }
 
     pub fn draw(&mut self, mut target: Target<'_>, pose: Pose, blur_enabled: bool) -> Result<()> {
-        draw_feedback(&mut target, pose, (self.height - pose.shell.1) * 0.5);
         if pose.alpha <= 0.0 {
             return Ok(());
         }
@@ -1112,17 +1110,13 @@ impl Panel {
         if blur > 0.0 && self.blurred.is_none() {
             self.snapshot(target.scale, pose)?;
         }
-        let (cx, top) = target.origin;
-        let scale = target.scale;
-        let x = cx - self.layout.width * pose.scale / 2.0 + pose.x;
-        let y = top + pose.y + self.height * 0.2 * (1.0 - pose.scale) + pose.press_y;
-        target.origin = (x / pose.scale, y / pose.scale);
+        target.origin.0 += pose.x - self.layout.width * 0.5;
+        target.origin.1 += pose.y + pose.press_y;
         target.opacity = pose.alpha * (1.0 - blur);
-        target.scale = scale * pose.scale;
         if blur > 0.0
             && let Some(snapshot) = &self.blurred
         {
-            draw_blur(&mut target, snapshot, pose.alpha * blur, pose.scale);
+            draw_blur(&mut target, snapshot, pose.alpha * blur);
         } else if blur == 0.0 {
             self.blurred = None;
         }
@@ -1135,11 +1129,11 @@ impl Panel {
     clippy::cast_sign_loss,
     reason = "Clipped origin and finite positive DPI scale"
 )]
-fn draw_blur(target: &mut Target<'_>, snapshot: &RgbaImage, alpha: f64, zoom: f64) {
+fn draw_blur(target: &mut Target<'_>, snapshot: &RgbaImage, alpha: f64) {
     let left = (target.origin.0 - 10.0) * target.scale;
     let top = (target.origin.1 - 10.0) * target.scale;
-    let width = f64::from(snapshot.width()) * zoom;
-    let height = f64::from(snapshot.height()) * zoom;
+    let width = f64::from(snapshot.width());
+    let height = f64::from(snapshot.height());
     for row in target.clip.top..target.clip.bottom {
         let v = ((f64::from(row) + 0.5 - top) / height) as f32;
         for col in target.clip.left..target.clip.right {

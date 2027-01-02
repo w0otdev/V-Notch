@@ -87,6 +87,12 @@ impl LanguageMenu<'_> {
             .saturating_sub(count / 2)
             .min(items.len().saturating_sub(count));
         self.track.clear_prefix();
+        let glass = self
+            .output
+            .data
+            .notch_style
+            .eq_ignore_ascii_case("liquidglass");
+        self.output.panel.interaction.set_menu_glass(glass);
         self.output.panel.menu = Some((hit, index));
         self.output.panel.last_menu = self.output.panel.menu;
         self.output

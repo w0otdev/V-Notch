@@ -290,10 +290,14 @@ impl Panel {
         } else {
             0.0
         };
-        canvas.icon(
+        canvas.morph_icon(
+            ratio,
             (icons, 7 + icon),
-            (center.0, center.1 + dy * pose.icon_scale),
-            (ratio * pose.icon_scale, 0.0, [10, 132, 255]),
+            (
+                center.0,
+                center.1 + dy * crate::motion::liquid_axes(pose.icon_scale).1,
+            ),
+            (pose.icon_scale, 0.0, [10, 132, 255]),
         );
     }
 }

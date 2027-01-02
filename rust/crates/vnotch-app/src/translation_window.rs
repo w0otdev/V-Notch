@@ -179,6 +179,16 @@ impl Translation {
         super::apply_visibility(self.popup.hwnd, enabled);
     }
 
+    pub(super) fn sync_interaction_sounds(&mut self, data: &NotchSettings) {
+        self.output.data.enable_interaction_sounds = data.enable_interaction_sounds;
+        self.output.data.interaction_sound_volume = data.interaction_sound_volume;
+    }
+
+    pub(super) fn set_reduced_motion(&mut self, reduced: bool) {
+        self.popup.reduced = reduced;
+        self.output.motion.expand_morph = self.output.motion.expand_morph.filter(|_| !reduced);
+    }
+
     fn empty(hwnd: HWND, backend: Backend, data: &NotchSettings, reduced: bool) -> Self {
         let now = Instant::now();
         Self {
@@ -212,8 +222,7 @@ impl Translation {
         let ui_language_changed = self.output.data.language != data.language;
         let invisible_changed = self.output.data.invisible_mode != data.invisible_mode;
         self.output.data = data.clone();
-        self.popup.reduced = reduced;
-        self.output.motion.expand_morph = self.output.motion.expand_morph.filter(|_| !reduced);
+        self.set_reduced_motion(reduced);
         self.output.locale.set_language(&data.language);
         if invisible_changed {
             self.apply_invisible(data.invisible_mode);

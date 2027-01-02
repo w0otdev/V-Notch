@@ -29,6 +29,7 @@ pub struct MenuSurfacePose {
 
 #[derive(Clone, Copy, Debug)]
 struct ClosingSurface {
+    liquid: bool,
     start: f64,
     from_opacity: f64,
     from_scale_x: f64,
@@ -40,7 +41,12 @@ struct ClosingSurface {
 }
 
 impl ClosingSurface {
-    fn from_state(surface: &MenuSurfaceMotionState, anchor: (f64, f64), now: f64) -> Self {
+    fn from_state(
+        surface: &MenuSurfaceMotionState,
+        anchor: (f64, f64),
+        now: f64,
+        liquid: bool,
+    ) -> Self {
         let from_opacity = surface.opacity.clamp(0.0, 1.0);
         let from_scale_x = surface.scale_x.clamp(0.85, 1.05);
         let from_scale_y = surface.scale_y.clamp(0.85, 1.05);
@@ -53,6 +59,7 @@ impl ClosingSurface {
             anchor,
         };
         Self {
+            liquid,
             start: now,
             from_opacity,
             from_scale_x,
@@ -65,6 +72,11 @@ impl ClosingSurface {
     }
 
     fn step(&mut self, now: f64) -> bool {
+        if self.liquid {
+            self.pose.opacity = self.from_opacity
+                * crate::menu_motion::menu_progress((now - self.start) * 0.001, true);
+            return self.pose.opacity > 0.;
+        }
         let t = progress(now - self.start, 150.0);
         let eased = tray_ease_out(t);
         self.pose = MenuSurfacePose {
@@ -259,9 +271,9 @@ impl SubmenuMotion {
         self.moving || self.highlight.active()
     }
 
-    fn step_springs(&mut self, seconds: f64, reduced: bool) {
+    fn step_springs(&mut self, seconds: f64, reduced: bool, liquid: bool) {
         if self.moving {
-            self.moving = !step_menu_surface(&mut self.surface, seconds, reduced);
+            self.moving = !step_surface(&mut self.surface, seconds, reduced, liquid);
         }
         if self.highlight.moving {
             self.highlight.step_spring(seconds, reduced);
@@ -277,6 +289,19 @@ impl SubmenuMotion {
             y: self.surface.y,
             anchor: self.anchor,
         }
+    }
+}
+
+fn step_surface(
+    surface: &mut MenuSurfaceMotionState,
+    seconds: f64,
+    reduced: bool,
+    liquid: bool,
+) -> bool {
+    if liquid {
+        crate::menu_motion::step_liquid_open(surface, seconds, reduced)
+    } else {
+        step_menu_surface(surface, seconds, reduced)
     }
 }
 
@@ -304,6 +329,7 @@ enum PillState {
 }
 
 pub(crate) struct MenuMotion {
+    pub(crate) liquid: bool,
     highlight: HighlightPill,
     surface: MenuSurfaceMotionState,
     anchor: (f64, f64),
@@ -318,6 +344,7 @@ pub(crate) struct MenuMotion {
 impl Default for MenuMotion {
     fn default() -> Self {
         Self {
+            liquid: false,
             highlight: HighlightPill::default(),
             surface: settled_menu_surface(),
             anchor: (0.0, 0.05),
@@ -405,7 +432,11 @@ impl MenuMotion {
         (now, mode): (f64, MotionMode),
     ) {
         let closing = self.closing.take();
-        *self = Self::default();
+        let liquid = self.liquid;
+        *self = Self {
+            liquid,
+            ..Self::default()
+        };
         self.anchor = anchor;
         self.last = now;
         if animate_open && mode != MotionMode::Reduced {
@@ -425,7 +456,8 @@ impl MenuMotion {
         if self.surface_moving {
             let seconds = ((now - self.last) * 0.001).clamp(0.0, 0.05);
             if seconds > 0.0 || reduced {
-                self.surface_moving = !step_menu_surface(&mut self.surface, seconds, reduced);
+                self.surface_moving =
+                    !step_surface(&mut self.surface, seconds, reduced, self.liquid);
             }
             self.last = now;
         }
@@ -435,7 +467,7 @@ impl MenuMotion {
             self.closing = None;
             return;
         }
-        let surface = ClosingSurface::from_state(&self.surface, self.anchor, now);
+        let surface = ClosingSurface::from_state(&self.surface, self.anchor, now, self.liquid);
         self.closing = Some(ClosingMenu::new(menu, surface));
     }
 
@@ -444,8 +476,16 @@ impl MenuMotion {
             return;
         }
         self.last = now;
-        self.closing_submenu = None;
-        self.submenu = Some(SubmenuMotion::open(anchor, mode));
+        let mut sub = SubmenuMotion::open(anchor, mode);
+        if let Some(closing) = self.closing_submenu.take()
+            && self.liquid
+            && closing.liquid
+            && sub.moving
+        {
+            sub.surface = settled_menu_surface();
+            sub.surface.opacity = closing.pose.opacity;
+        }
+        self.submenu = Some(sub);
     }
 
     pub(super) fn close_submenu(&mut self, now: f64, mode: MotionMode) {
@@ -459,11 +499,16 @@ impl MenuMotion {
         if sub.moving {
             let seconds = ((now - self.last) * 0.001).clamp(0.0, 0.05);
             if seconds > 0.0 {
-                let _ = step_menu_surface(&mut sub.surface, seconds, false);
+                let _ = step_surface(&mut sub.surface, seconds, false, self.liquid);
             }
             self.last = now;
         }
-        self.closing_submenu = Some(ClosingSurface::from_state(&sub.surface, sub.anchor, now));
+        self.closing_submenu = Some(ClosingSurface::from_state(
+            &sub.surface,
+            sub.anchor,
+            now,
+            self.liquid,
+        ));
     }
 
     fn select(&mut self, row: Option<(f64, f64)>, (now, mode): (f64, MotionMode), danger: bool) {
@@ -511,10 +556,10 @@ impl MenuMotion {
             self.highlight.step_spring(seconds, reduced);
         }
         if self.surface_moving {
-            self.surface_moving = !step_menu_surface(&mut self.surface, seconds, reduced);
+            self.surface_moving = !step_surface(&mut self.surface, seconds, reduced, self.liquid);
         }
         if let Some(sub) = &mut self.submenu {
-            sub.step_springs(seconds, reduced);
+            sub.step_springs(seconds, reduced, self.liquid);
         }
     }
 
@@ -539,7 +584,12 @@ impl MenuMotion {
         let seconds = ((now - self.last) * 0.001).clamp(0.0, 0.05);
         self.last = now;
         self.step_springs(seconds, reduced);
-        self.step_closing(now);
+        if reduced && self.liquid {
+            self.closing = None;
+            self.closing_submenu = None;
+        } else {
+            self.step_closing(now);
+        }
         self.danger.step(now);
         self.highlight.press.step(now);
         if let Some(sub) = &mut self.submenu {

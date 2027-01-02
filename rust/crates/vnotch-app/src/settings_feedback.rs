@@ -1,11 +1,9 @@
 //! SettingsWindow.ToggleMotion and the standard and primary button templates.
 use super::{Action, Color, Rect, SettingsView, contains};
 use crate::canvas::same_rect;
-use crate::motion::{mix, progress, spline};
+use crate::motion::{ButtonSpring, ButtonTransform, SpringState, mix, progress, spline};
 use crate::settings_editor::{Editor, Section, Slider, color};
-use vnotch_core::foundation::math::{
-    MotionMode, SettingsSwitchInput, elastic_slider_overscroll, settings_switch_motion,
-};
+use vnotch_core::foundation::math::{MotionMode, elastic_slider_overscroll};
 
 #[cfg(test)]
 mod tests {
@@ -64,26 +62,130 @@ mod tests {
 
     #[test]
     fn switch_reverses_from_the_displayed_pose_and_preserves_the_press() {
-        let mut motion = Switch::new(false);
-        motion.target((false, true), false);
+        let mut motion = Thumb::new(0.0, 20.0);
+        motion.target(0.0, true, None, false);
         motion.advance(0.130);
-        let pressed = motion.pose();
-        assert_eq!(pressed, [1.8, 1.15, 0.94, 0.0]);
-        motion.target((true, false), false);
-        assert_eq!(motion.pose(), pressed);
+        assert!(motion.lift.value > 0.9);
+        motion.target(20.0, false, None, false);
         motion.advance(0.075);
-        let halfway = motion.pose();
-        assert_eq!(&halfway[1..3], &[1.08, 0.96]);
-        assert!((1.8..26.0).contains(&halfway[0]));
-        assert!((0.0..1.0).contains(&halfway[3]));
-        motion.target((false, false), false);
-        assert_eq!(motion.pose(), halfway);
-        motion.advance(0.250);
-        assert_eq!(motion.pose(), [0.0, 1.0, 1.0, 0.0]);
+        let halfway = motion.position;
+        assert!((0.0..20.0).contains(&halfway.value));
+        assert!(halfway.velocity > 0.0);
+        motion.target(0.0, false, None, false);
+        assert_eq!(motion.position.value, halfway.value);
+        assert_eq!(motion.position.velocity, halfway.velocity);
+        motion.advance(2.0);
+        assert_eq!(motion.position.value, 0.0);
         assert!(!motion.moving());
-        motion.target((true, true), true);
-        assert_eq!(motion.pose(), [26.0, 1.0, 1.0, 1.0]);
+        motion.target(20.0, true, None, true);
+        assert_eq!(motion.position.value, 20.0);
         assert!(!motion.moving());
+    }
+
+    #[test]
+    fn pointer_focus_does_not_draw_a_second_segment_outline() {
+        let mut feedback = Feedback::default();
+        let cell = [100.0, 20.0, 100.0, 34.0];
+        feedback.begin(Some(cell), false);
+        feedback.pointer_focus = Some(cell);
+        assert!(!feedback.segment_focus());
+        feedback.begin(Some([200.0, 20.0, 100.0, 34.0]), false);
+        assert!(feedback.segment_focus());
+        feedback.begin(Some(cell), false);
+        assert!(feedback.segment_focus());
+    }
+
+    #[test]
+    fn skin_selector_keeps_geometry_and_motion_when_reversed() -> crate::Result<()> {
+        use crate::settings_editor::Choice;
+        let mut editor = Editor::new(&NotchSettings::default(), Section::Skins);
+        editor.edit(Action::Select(Choice::Skin, 0), 0.0);
+        let mut view = SettingsView::new(120)?;
+        view.draw(&editor)?;
+        let selector = |view: &SettingsView| {
+            view.find_hit(|a| matches!(a, Action::Select(Choice::Skin, 1)))
+                .map(|hit| hit.0)
+        };
+        let original = selector(&view).ok_or("missing skin selector")?;
+        for index in [1, 0, 1] {
+            editor.edit(Action::Select(Choice::Skin, index), 0.0);
+            view.draw(&editor)?;
+            view.advance_page(&editor, 0.075)?;
+            assert_eq!(selector(&view), Some(original));
+            let thumb = view
+                .feedback
+                .controls
+                .iter()
+                .find(|c| c.key == "combo.skin")
+                .and_then(|c| c.switch.as_ref())
+                .ok_or("missing skin thumb")?;
+            assert!((0.0..original[2]).contains(&thumb.position.value));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn segment_drag_tracks_the_pointer_then_returns_to_selection() {
+        let mut thumb = Thumb::new(100.0, 100.0);
+        thumb.target(100.0, true, Some(42.0), false);
+        thumb.advance(0.18);
+        assert!((thumb.position.value - 42.0).abs() < 0.1);
+        assert!(thumb.lift.value > 0.9);
+        thumb.target(100.0, false, None, false);
+        thumb.advance(2.0);
+        assert_eq!(thumb.position.value, 100.0);
+        assert!(!thumb.moving());
+    }
+
+    #[test]
+    fn notes_switch_releases_on_original_row_even_outside_its_bounds() -> crate::Result<()> {
+        let mut view = SettingsView::new(120)?;
+        let rect = [270.0, 100.0, 450.0, 36.0];
+        view.hits.push((rect, Action::Tab(6)));
+        view.feedback.begin(None, false);
+        view.feedback.switch("nav.notes", (301.0, 118.0), true);
+        view.control_input(Some((311.0, 118.0)), Some(rect));
+        let target = view
+            .switch_release_point(rect, (265.0, 140.0))
+            .ok_or("lost captured switch")?;
+        let (_, action) = view.hit(target).ok_or("missing Notes action")?;
+        assert!(matches!(action, Action::Tab(6)));
+        let mut editor = Editor::new(&NotchSettings::default(), Section::Appearance);
+        assert!(editor.edit(action, 0.0));
+        assert!(
+            !editor
+                .data
+                .visible_nav_tabs
+                .split(',')
+                .any(|tab| tab == "Notes")
+        );
+        assert!(view.switch_release_point(rect, (340.0, 118.0)).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn slider_grab_keeps_the_pointer_offset_and_track_clicks_seek() {
+        let rect = [100.0, 0.0, 237.0, 36.0];
+        let drag = SettingsView::slider_travel(rect, 0.5, 230.0);
+        assert_eq!((230.0 - drag[0]) / drag[2], 0.5);
+        assert_eq!(
+            SettingsView::slider_travel(rect, 0.5, 300.0),
+            [118.5, 0.0, 200.0, 36.0]
+        );
+    }
+
+    #[test]
+    fn switch_drag_changes_only_when_crossing_the_midpoint() -> crate::Result<()> {
+        let mut view = SettingsView::new(96)?;
+        let rect = [10.0, 10.0, 120.0, 40.0];
+        let center = (100.0, 30.0);
+        view.feedback.begin(None, false);
+        view.feedback.switch("toggle", center, false);
+        view.control_input(Some((90.0, 30.0)), Some(rect));
+        assert_eq!(view.thumb_release(rect, (90.0, 30.0)), None);
+        assert_eq!(view.thumb_release(rect, (95.0, 30.0)), Some(false));
+        assert_eq!(view.thumb_release(rect, (110.0, 30.0)), Some(true));
+        Ok(())
     }
 
     #[test]
@@ -128,6 +230,7 @@ mod tests {
         assert!((view.max_scroll - original - (10.0 + 108.0 * 0.25)).abs() < 0.01);
         view.advance_page(&editor, 0.180)?;
         assert!((view.max_scroll - original).abs() < 0.01);
+        view.advance_page(&editor, 2.0)?;
         assert!(!view.controls_moving());
         view.reduced_motion = true;
         editor.data.enable_notch_border = true;
@@ -169,6 +272,8 @@ mod tests {
             view.advance_page(&editor, 0.21)?;
             assert!(view.controls_moving());
             view.advance_page(&editor, 0.21)?;
+            assert_eq!(view.feedback.flash_remaining, 0.0);
+            view.advance_page(&editor, 2.0)?;
             assert!(!view.controls_moving());
             let mut settled = SettingsView::new(dpi)?;
             settled.draw(&editor)?;
@@ -244,7 +349,7 @@ mod tests {
         resized.resume_motion(&mut view);
         resized.draw(&editor)?;
         assert!(resized.controls_moving());
-        resized.advance_page(&editor, 0.175)?;
+        resized.advance_page(&editor, 2.0)?;
         assert!(!resized.controls_moving());
         let mut settled = SettingsView::new(144)?;
         settled.draw(&editor)?;
@@ -270,9 +375,51 @@ mod tests {
         view.draw(&editor)?;
         assert!(view.controls_moving());
         assert!(!view.sidebar_only());
-        view.advance_entrance(&editor, 0.26)?;
+        view.advance_entrance(&editor, 2.0)?;
+        view.advance_page(&editor, 2.0)?;
         assert!(!view.controls_moving());
         Ok(())
+    }
+
+    #[test]
+    fn compact_press_fades_when_dragged_outside() {
+        let mut feedback = Feedback::default();
+        let rect = [10.0, 10.0, 30.0, 30.0];
+        let mut draw = |dt, inside: bool| {
+            feedback.advance(dt);
+            feedback.begin(None, false);
+            feedback.hovered = inside.then_some(rect);
+            feedback.pressed = Some(rect);
+            feedback.exact_compact_button("clear", rect).1
+        };
+        draw(0.0, true);
+        assert!(draw(0.1, true) > 0.0);
+        draw(0.0, false);
+        assert_eq!(draw(0.2, false), 0.0);
+    }
+
+    #[test]
+    fn button_drag_has_a_fixed_hit_box_and_a_bounded_return() {
+        let mut feedback = Feedback::default();
+        let rect = [10.0, 10.0, 100.0, 40.0];
+        let draw = |feedback: &mut Feedback, dt, point, down: bool| {
+            feedback.advance(dt);
+            feedback.begin(None, false);
+            feedback.hovered = Some(rect);
+            feedback.pointer = Some(point);
+            feedback.pressed = down.then_some(rect);
+            feedback.button("save", (60.0, 30.0), true).3
+        };
+        draw(&mut feedback, 0.0, (60.0, 30.0), true);
+        let held = draw(&mut feedback, 0.1, (100.0, 40.0), true);
+        assert!(held.scale < 1.0 && held.offset.0 > 0.0 && held.offset.0 < 4.0);
+        assert_eq!(feedback.controls[0].center, (60.0, 30.0));
+        draw(&mut feedback, 0.0, (100.0, 40.0), false);
+        let released = draw(&mut feedback, 0.10, (100.0, 40.0), false);
+        assert!(released.scale > 1.0 && released.offset.0 < 0.0);
+        let settled = draw(&mut feedback, 0.25, (100.0, 40.0), false);
+        assert_eq!(settled.offset, (0.0, 0.0));
+        assert!(!feedback.controls[0].moving());
     }
 
     #[test]
@@ -310,7 +457,7 @@ mod tests {
                 assert!(view.image != hovered);
                 assert!(view.control_input(None, None));
                 view.draw(&editor)?;
-                view.advance_page(&editor, 0.3)?;
+                view.advance_page(&editor, 2.0)?;
                 assert!(!view.controls_moving());
                 assert!(view.image == idle);
                 editor.input.keyboard_focus = Some(rect);
@@ -542,7 +689,7 @@ mod tests {
             fb.advance(dt);
             fb.begin(None, false);
             let s = fb.slider("s", (300.0, 200.0), (Slider::Width, p, true));
-            let (_, _, _, ch) = fb.combo("c", (300.0, 300.0), open);
+            let (_, _, _, ch, _) = fb.combo("c", (300.0, 300.0), open);
             (s, ch)
         };
         let (p0, ch0) = step(&mut fb, 0.0, 0.5, false);
@@ -553,13 +700,32 @@ mod tests {
         assert!(fb.controls.iter().any(Control::moving));
         let (mid, ch_mid) = step(&mut fb, 0.085, 0.8, true);
         assert!(mid.progress > 0.55 && mid.progress < 0.8 && ch_mid > 0.2 && ch_mid < 0.99);
-        fb.set_slider_drag(Some((Slider::Width, 60.0, 300.0)));
+        step(&mut fb, 0.5, 0.8, true);
+        fb.set_slider_drag(Some((Slider::Width, 90.0, 300.0)));
+        let (pressed, _) = step(&mut fb, 0.0, 0.3, true);
+        assert_eq!(pressed.progress, 0.8);
+        assert!(fb.release_slider_drag());
+        let (gliding, _) = step(&mut fb, 0.05, 0.3, true);
+        assert!(gliding.progress > 0.3 && gliding.progress < 0.8);
+        step(&mut fb, 0.5, 0.3, true);
+        for offset in [150.0, 150.25, 150.5] {
+            assert!(fb.set_slider_drag(Some((Slider::Width, offset, 300.0))));
+            let (start, _) = step(&mut fb, 0.0, 0.5, true);
+            let (following, _) = step(&mut fb, 0.016, 0.5, true);
+            assert!(following.progress > start.progress && following.progress < offset / 300.0);
+            let (pose, _) = step(&mut fb, 0.5, 0.5, true);
+            assert!((pose.progress - offset / 300.0).abs() < 1e-6);
+        }
+        fb.set_slider_drag(Some((Slider::Width, 360.0, 300.0)));
         let (stretched, _) = step(&mut fb, 0.0, 1.0, true);
         assert!(stretched.scale_x > 1.01 && stretched.scale_y < 0.99 && stretched.dragging);
+        let (held, _) = step(&mut fb, 0.18, 1.0, true);
+        assert!(held.lift > 0.99);
         assert!(fb.release_slider_drag());
         let (rebound, _) = step(&mut fb, 0.100, 1.0, true);
         assert!((rebound.scale_x - 1.0).abs() > 1e-4 && fb.controls[0].moving());
         let (settled, ch_end) = step(&mut fb, 0.250, 1.0, true);
+        assert_eq!(settled.lift, 0.0);
         assert!((settled.scale_x - 1.0).abs() < 1e-6 && (ch_end - 1.0).abs() < 1e-6);
         assert!(!fb.controls.iter().any(Control::moving));
         Ok(())
@@ -638,8 +804,7 @@ impl Fade {
 pub(super) struct SliderPose {
     pub progress: f64,
     pub hover: f64,
-    pub ind_sx: f64,
-    pub ind_sy: f64,
+    pub lift: f64,
     pub scale_x: f64,
     pub scale_y: f64,
     pub anchor_x: f64,
@@ -670,9 +835,10 @@ impl SpringRelease {
 #[derive(Clone)]
 struct SliderMotion {
     id: Slider,
-    glide: Fade,
-    ind_sx: Fade,
-    ind_sy: Fade,
+    glide: SpringState,
+    target: f64,
+    tracking: bool,
+    lift: Fade,
     scale_x: f64,
     scale_y: f64,
     anchor_x: f64,
@@ -683,9 +849,10 @@ impl SliderMotion {
     fn new(id: Slider, initial: f64) -> Self {
         Self {
             id,
-            glide: Fade::settled(initial),
-            ind_sx: Fade::settled(1.0),
-            ind_sy: Fade::settled(1.0),
+            glide: SpringState::rest(initial * 100.0),
+            target: initial * 100.0,
+            tracking: false,
+            lift: Fade::settled(0.0),
             scale_x: 1.0,
             scale_y: 1.0,
             anchor_x: 0.5,
@@ -694,9 +861,13 @@ impl SliderMotion {
     }
 
     fn advance(&mut self, seconds: f64) {
-        self.glide.elapsed += seconds;
-        self.ind_sx.elapsed += seconds;
-        self.ind_sy.elapsed += seconds;
+        let (response, damping) = if self.tracking {
+            (0.10, 0.78)
+        } else {
+            (0.23, 0.84)
+        };
+        self.glide.step(self.target, response, damping, seconds);
+        self.lift.elapsed += seconds;
         if let Some(release) = &mut self.release {
             release.elapsed += seconds;
             if !release.moving() {
@@ -707,9 +878,9 @@ impl SliderMotion {
     }
 
     fn moving(&self) -> bool {
-        self.glide.moving()
-            || self.ind_sx.moving()
-            || self.ind_sy.moving()
+        self.glide.value != self.target
+            || self.glide.velocity != 0.0
+            || self.lift.moving()
             || self.release.is_some_and(SpringRelease::moving)
     }
 
@@ -732,37 +903,37 @@ impl SliderMotion {
         self.release = None;
     }
 
-    fn update_targets(
-        &mut self,
-        target: f64,
-        (hover, dragging, onscreen): (bool, bool, bool),
-        reduced: bool,
-    ) {
-        let glide_dur = if reduced || dragging || !onscreen {
+    fn update_targets(&mut self, target: f64, (dragging, onscreen): (bool, bool), reduced: bool) {
+        let target = target * 100.0;
+        if reduced || !onscreen {
+            self.glide = SpringState::rest(target);
+            self.tracking = false;
+        } else if dragging {
+            if self.lift.to == 0.0 {
+                self.tracking = false;
+            } else if target != self.target {
+                self.tracking = true;
+            }
+        } else if self.lift.to == 0.0 && target != self.target {
+            self.tracking = false;
+        }
+        self.target = target;
+        let duration = if reduced {
             0.0
+        } else if dragging {
+            0.16
         } else {
-            0.170
+            0.2
         };
-        self.glide.target(target, glide_dur, cubic);
-        let (width_scale, height_scale) = if dragging {
-            (1.18, 1.16)
-        } else if hover {
-            (1.08, 1.08)
-        } else {
-            (1.0, 1.0)
-        };
-        let ind_dur = if reduced { 0.0 } else { 0.160 };
-        self.ind_sx.target(width_scale, ind_dur, cubic);
-        self.ind_sy.target(height_scale, ind_dur, cubic);
+        self.lift.target(f64::from(dragging), duration, cubic);
     }
 
     fn pose(&self, hover: f64, (focused, dragging): (bool, bool)) -> SliderPose {
         let (scale_x, scale_y, anchor_x) = self.scale(dragging);
         SliderPose {
-            progress: self.glide.value(cubic),
+            progress: (self.glide.value / 100.0).clamp(0.0, 1.0),
             hover,
-            ind_sx: self.ind_sx.value(cubic),
-            ind_sy: self.ind_sy.value(cubic),
+            lift: self.lift.value(cubic),
             scale_x,
             scale_y,
             anchor_x,
@@ -818,100 +989,92 @@ impl StarPulse {
 }
 
 #[derive(Clone)]
-struct Switch {
-    checked: bool,
-    pressed: bool,
-    from: [f64; 3],
-    to: [f64; 3],
-    elapsed: f64,
-    duration: f64,
-    track: Fade,
+struct Thumb {
+    position: SpringState,
+    lift: SpringState,
+    chase: SpringState,
+    home: f64,
+    step: f64,
+    held: bool,
+    drag: Option<f64>,
 }
 
-impl Switch {
-    fn new(checked: bool) -> Self {
-        let pose = [if checked { 26.0 } else { 0.0 }, 1.0, 1.0];
+impl Thumb {
+    fn new(home: f64, step: f64) -> Self {
         Self {
-            checked,
-            pressed: false,
-            from: pose,
-            to: pose,
-            elapsed: 0.0,
-            duration: 0.0,
-            track: Fade {
-                to: f64::from(checked),
-                ..Default::default()
-            },
+            position: SpringState::rest(home),
+            lift: SpringState::default(),
+            chase: SpringState::default(),
+            home,
+            step,
+            held: false,
+            drag: None,
         }
     }
 
-    fn target(&mut self, (checked, pressed): (bool, bool), reduced: bool) {
+    fn target(&mut self, home: f64, held: bool, drag: Option<f64>, reduced: bool) {
         if reduced {
-            *self = Self::new(checked);
+            *self = Self::new(home, self.step);
             return;
         }
-        if checked == self.checked && pressed == self.pressed {
-            return;
+        if home != self.home && self.lift.value < 0.3 && self.position.velocity == 0.0 {
+            self.lift.value = 0.31;
         }
-        let changed = checked != self.checked;
-        let [x, sx, sy, _] = self.pose();
-        self.from = [x, sx, sy];
-        self.elapsed = 0.0;
-        self.checked = checked;
-        self.pressed = pressed && !changed;
-        let motion = settings_switch_motion(&SettingsSwitchInput {
-            track_width: 52.0,
-            thumb_width: 22.0,
-            margin_x: 2.0,
-            is_checked: checked,
-            is_pressed: self.pressed,
-            motion_mode: MotionMode::Normal,
-        });
-        self.to = [
-            motion.target_x + motion.press_shift_x,
-            motion.press_scale_x,
-            motion.press_scale_y,
-        ];
-        self.duration = if changed {
-            f64::from(motion.duration_ms.max(180)) / 1000.0
-        } else {
-            0.130
-        };
-        self.track.target(f64::from(checked), 0.180, apple);
-    }
-
-    fn pose(&self) -> [f64; 4] {
-        let t = if self.elapsed >= self.duration {
-            1.0
-        } else {
-            apple(self.elapsed / self.duration)
-        };
-        let scale = |axis: usize, peak| {
-            if self.duration <= 0.130 {
-                return mix(self.from[axis], self.to[axis], t);
-            }
-            // The cap has its own keyframes in AnimateSettingsSwitchThumbLiquidMorph.
-            if self.elapsed < 0.075 {
-                mix(self.from[axis], peak, cubic(self.elapsed / 0.075))
-            } else {
-                mix(peak, 1.0, apple(progress(self.elapsed - 0.075, 0.115)))
-            }
-        };
-        [
-            mix(self.from[0], self.to[0], t),
-            scale(1, 1.08),
-            scale(2, 0.96),
-            self.track.value(apple),
-        ]
-    }
-
-    fn advance(&mut self, seconds: f64) {
-        self.elapsed += seconds;
-        self.track.elapsed += seconds;
+        self.home = home;
+        self.held = held;
+        self.drag = drag;
     }
 
     fn moving(&self) -> bool {
-        self.elapsed < self.duration || self.track.elapsed < self.track.duration
+        self.position.value != self.drag.unwrap_or(self.home)
+            || self.position.velocity != 0.0
+            || self.lift.value != f64::from(self.held)
+            || self.lift.velocity != 0.0
+            || self.chase.velocity != 0.0
+            || self.chase.value != 0.0
+    }
+
+    fn advance(&mut self, seconds: f64) {
+        let mut remaining = seconds.clamp(0.0, 3.0);
+        let (response, damping) = if self.drag.is_some() {
+            (0.13, 0.90)
+        } else if self.step == 20.0 {
+            (0.30, 0.82)
+        } else {
+            (0.36, 0.80)
+        };
+        let target = self.drag.unwrap_or(self.home);
+        while remaining > 0.0 && self.moving() {
+            let dt = remaining.min(1.0 / 120.0);
+            remaining -= dt;
+            self.position.step(target, response, damping, dt);
+            let far = (self.position.value - target).abs() > self.step.max(36.0) * 0.18;
+            if self.held || (far && self.lift.value > 0.3) {
+                self.lift.step(1.0, 0.27, 0.72, dt);
+            } else {
+                self.lift.step(0.0, 0.36, 0.76, dt);
+            }
+            self.chase
+                .step(self.position.velocity.abs(), 0.628, 0.5, dt);
+            if self.position.velocity == 0.0
+                && self.chase.velocity.abs() + self.chase.value.abs() * 10.0 < 1.0
+            {
+                self.chase = SpringState::default();
+            }
+        }
+    }
+
+    fn pose(&self) -> [f64; 4] {
+        let lift = self.lift.value.max(0.0);
+        let acceleration = if self.step == 20.0 { 2400.0 } else { 3200.0 };
+        let stretch =
+            1.0 + 0.159 * (self.chase.velocity / acceleration).tanh() * (0.2 + 0.8 * lift.min(1.0));
+        [
+            self.position.value,
+            stretch,
+            lift,
+            (self.position.value / self.step).clamp(0.0, 1.0),
+        ]
     }
 }
 
@@ -922,17 +1085,34 @@ struct Control {
     visible: bool,
     hover: Fade,
     press: Fade,
+    spring: ButtonSpring,
+    now: f64,
     state: Option<Fade>,
-    switch: Option<Switch>,
+    switch: Option<Thumb>,
     slider: Option<SliderMotion>,
 }
 
 impl Control {
+    fn transform(
+        &mut self,
+        (hover, held): (bool, bool),
+        point: Option<(f64, f64)>,
+        reduced: bool,
+        down: f64,
+    ) -> ButtonTransform {
+        self.spring.set(hover, held, (self.now, reduced));
+        if let Some(point) = point {
+            self.spring.drag(point);
+        }
+        self.spring.transform(self.now, down)
+    }
+
     fn moving(&self) -> bool {
         self.hover.moving()
             || self.press.moving()
+            || self.spring.animating(self.now)
             || self.state.is_some_and(Fade::moving)
-            || self.switch.as_ref().is_some_and(Switch::moving)
+            || self.switch.as_ref().is_some_and(Thumb::moving)
             || self.slider.as_ref().is_some_and(SliderMotion::moving)
     }
 }
@@ -1591,6 +1771,7 @@ impl BadgeAnim {
 #[derive(Clone, Copy)]
 struct SliderDrag {
     slider: Slider,
+    progress: f64,
     overflow: f64,
     usable_width: f64,
 }
@@ -1616,6 +1797,8 @@ pub(super) struct Feedback {
     controls: Vec<Control>,
     star: StarPulse,
     slider_drag: Option<SliderDrag>,
+    pointer_focus: Option<Rect>,
+    grab: Option<f64>,
     pointer: Option<(f64, f64)>,
     hovered: Option<Rect>,
     pressed: Option<Rect>,
@@ -1625,6 +1808,9 @@ pub(super) struct Feedback {
 
 impl Feedback {
     pub(super) fn begin(&mut self, focused: Option<Rect>, reduced: bool) {
+        if focused != self.pointer_focus {
+            self.pointer_focus = None;
+        }
         self.focused = focused;
         self.reduced = reduced;
         if reduced {
@@ -2009,6 +2195,7 @@ impl Feedback {
         self.advance_panel_motions(seconds);
         self.flash_remaining = (self.flash_remaining - seconds).max(0.0);
         for control in &mut self.controls {
+            control.now += seconds.max(0.0) * 1000.0;
             control.hover.elapsed += seconds;
             control.press.elapsed += seconds;
             if let Some(state) = &mut control.state {
@@ -2044,15 +2231,20 @@ impl Feedback {
     }
 
     pub(super) fn set_slider_drag(&mut self, active: Option<(Slider, f64, f64)>) -> bool {
-        let next = active.map(|(slider, overflow, usable_width)| SliderDrag {
-            slider,
-            overflow,
-            usable_width,
+        let next = active.map(|(slider, offset, usable_width)| {
+            let position = offset.clamp(0.0, usable_width);
+            SliderDrag {
+                slider,
+                progress: position / usable_width,
+                overflow: offset - position,
+                usable_width,
+            }
         });
         let changed = match (self.slider_drag, next) {
             (None, None) => false,
             (Some(a), Some(b)) => {
                 a.slider != b.slider
+                    || (a.progress - b.progress).abs() > f64::EPSILON
                     || (a.overflow - b.overflow).abs() > 0.25
                     || (a.usable_width - b.usable_width).abs() > 0.25
             }
@@ -2109,6 +2301,8 @@ impl Feedback {
                     visible: false,
                     hover: Fade::default(),
                     press: Fade::default(),
+                    spring: ButtonSpring::default(),
+                    now: 0.0,
                     state: None,
                     switch: None,
                     slider: None,
@@ -2121,6 +2315,48 @@ impl Feedback {
         control
     }
 
+    fn thumb_drag(&self, center: (f64, f64), step: f64, span: f64, held: bool) -> Option<f64> {
+        let start = self.grab?;
+        let x = self.pointer?.0;
+        let limit = if step == 20.0 { 5.0 } else { 8.0 };
+        if !held
+            || (start - center.0).abs() > (span + step.max(40.0)) * 0.5
+            || (x - start).abs() < 3.0
+        {
+            return None;
+        }
+        let raw = x - center.0 + span * 0.5;
+        let bounded = raw.clamp(0.0, span);
+        Some(bounded + crate::motion::rubber_band(raw - bounded, limit))
+    }
+
+    pub(super) fn segment_focus(&self) -> bool {
+        self.focused.is_some() && self.pointer_focus.is_none()
+    }
+
+    pub(super) fn segment(
+        &mut self,
+        key: &str,
+        center: (f64, f64),
+        step: f64,
+        span: f64,
+        home: f64,
+    ) -> [f64; 4] {
+        let held = self.pressed.is_some_and(|rect| {
+            contains(rect, (self.grab.unwrap_or(center.0), center.1))
+                && (rect[0] + rect[2] * 0.5 - center.0).abs() <= span * 0.5 + 0.01
+        });
+        let drag = self.thumb_drag(center, step, span, held);
+        let reduced = self.reduced;
+        let control = self.control(key, center);
+        let thumb = control.switch.get_or_insert_with(|| Thumb::new(home, step));
+        if thumb.step != step {
+            *thumb = Thumb::new(home, step);
+        }
+        thumb.target(home, held, drag, reduced);
+        thumb.pose()
+    }
+
     pub(super) fn switch(
         &mut self,
         key: &str,
@@ -2130,7 +2366,8 @@ impl Feedback {
         let reduced = self.reduced;
         let focused = self.focused.is_some_and(|rect| contains(rect, center));
         let hover = self.hovered.is_some_and(|rect| contains(rect, center));
-        let pressed = hover && self.pressed == self.hovered;
+        let pressed = self.pressed.is_some_and(|rect| contains(rect, center));
+        let drag = self.thumb_drag(center, 20.0, 20.0, pressed);
         let control = self.control(key, center);
         let duration = if reduced {
             0.0
@@ -2140,8 +2377,9 @@ impl Feedback {
             0.200
         };
         control.hover.target(f64::from(hover), duration, cubic);
-        let switch = control.switch.get_or_insert_with(|| Switch::new(checked));
-        switch.target((checked, pressed), reduced);
+        let home = f64::from(checked) * 20.0;
+        let switch = control.switch.get_or_insert_with(|| Thumb::new(home, 20.0));
+        switch.target(home, pressed, drag, reduced);
         (switch.pose(), control.hover.value(cubic), focused)
     }
 
@@ -2204,28 +2442,21 @@ impl Feedback {
         (control.hover.value(cubic), control.press.value(cubic))
     }
 
-    fn hover_press(&mut self, key: &str, center: (f64, f64), timing: [f64; 4]) -> (f64, f64, bool) {
-        let reduced = self.reduced;
-        let focused = self.focused.is_some_and(|rect| contains(rect, center));
-        let hover = self.hovered.is_some_and(|rect| contains(rect, center));
-        let pressed = hover && self.pressed == self.hovered;
-        let control = self.control(key, center);
-        let (h, p) = Self::apply_hover_press(control, (hover, pressed), timing, reduced);
-        (h, p, focused)
-    }
-
     fn stateful(
         &mut self,
         (key, center): (&str, (f64, f64)),
         timing: [f64; 4],
         (active, state_dur): (bool, f64),
-    ) -> (f64, f64, bool, f64) {
+        down: f64,
+    ) -> (f64, f64, bool, f64, ButtonTransform) {
         let reduced = self.reduced;
         let focused = self.focused.is_some_and(|rect| contains(rect, center));
         let hover = self.hovered.is_some_and(|rect| contains(rect, center));
-        let pressed = hover && self.pressed == self.hovered;
+        let held = self.pressed.is_some_and(|rect| contains(rect, center));
+        let pointer = self.pointer;
         let control = self.control(key, center);
-        let (h, p) = Self::apply_hover_press(control, (hover, pressed), timing, reduced);
+        let transform = control.transform((hover, held), pointer, reduced || down >= 1.0, down);
+        let (h, p) = Self::apply_hover_press(control, (hover, hover && held), timing, reduced);
         let state = control
             .state
             .get_or_insert_with(|| Fade::settled(f64::from(active)));
@@ -2234,7 +2465,7 @@ impl Feedback {
             if reduced { 0.0 } else { state_dur },
             cubic,
         );
-        (h, p, focused, state.value(cubic))
+        (h, p, focused, state.value(cubic), transform)
     }
 
     pub(super) fn button(
@@ -2242,52 +2473,67 @@ impl Feedback {
         key: &str,
         center: (f64, f64),
         primary: bool,
-    ) -> (f64, f64, bool) {
-        if primary {
-            let reduced = self.reduced;
-            let focused = self.focused.is_some_and(|rect| contains(rect, center));
-            let hover = self.hovered.is_some_and(|rect| contains(rect, center));
-            let pressed = hover && self.pressed == self.hovered;
-            let control = self.control(key, center);
-            return Self::primary_feedback(control, (hover, pressed, focused), reduced);
-        }
-        self.hover_press(key, center, [0.160, 0.200, 0.080, 0.150])
-    }
-
-    pub(super) fn compact_button(&mut self, key: &str, center: (f64, f64)) -> (f64, f64, bool) {
-        self.hover_press(key, center, [0.140, 0.180, 0.070, 0.140])
-    }
-
-    pub(super) fn exact_compact_button(&mut self, key: &str, rect: Rect) -> (f64, f64, bool) {
-        let center = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+    ) -> (f64, f64, bool, ButtonTransform) {
         let reduced = self.reduced;
-        let focused = self.focused.is_some_and(|r| same_rect(r, rect));
-        let hover = self.hovered.is_some_and(|r| same_rect(r, rect));
-        let pressed = hover && self.pressed.is_some_and(|r| same_rect(r, rect));
+        let focused = self.focused.is_some_and(|rect| contains(rect, center));
+        let hover = self.hovered.is_some_and(|rect| contains(rect, center));
+        let held = self.pressed.is_some_and(|rect| contains(rect, center));
+        let pointer = self.pointer;
         let control = self.control(key, center);
-        let hover_dur = if reduced {
-            0.0
-        } else if hover {
-            0.140
+        let transform = control.transform((hover, held), pointer, reduced, 0.96);
+        let pressed = hover && held;
+        let (h, p) = if primary {
+            let (h, p, _) = Self::primary_feedback(control, (hover, pressed, focused), reduced);
+            (h, p)
         } else {
-            0.180
+            Self::apply_hover_press(
+                control,
+                (hover, pressed),
+                [0.160, 0.200, 0.080, 0.150],
+                reduced,
+            )
         };
-        let press_dur = if reduced {
-            0.0
-        } else if pressed {
-            0.070
-        } else {
-            0.140
-        };
-        control.hover.target(f64::from(hover), hover_dur, cubic);
-        control
-            .press
-            .target(f64::from(pressed && !reduced), press_dur, cubic);
-        (
-            control.hover.value(cubic),
-            control.press.value(cubic),
-            focused,
-        )
+        (h, p, focused, transform)
+    }
+
+    pub(super) fn compact_button(
+        &mut self,
+        key: &str,
+        center: (f64, f64),
+    ) -> (f64, f64, bool, ButtonTransform) {
+        self.compact_feedback(key, center, None)
+    }
+
+    pub(super) fn exact_compact_button(
+        &mut self,
+        key: &str,
+        rect: Rect,
+    ) -> (f64, f64, bool, ButtonTransform) {
+        let center = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+        self.compact_feedback(key, center, Some(rect))
+    }
+
+    fn compact_feedback(
+        &mut self,
+        key: &str,
+        center: (f64, f64),
+        exact: Option<Rect>,
+    ) -> (f64, f64, bool, ButtonTransform) {
+        let matches = |r| exact.map_or_else(|| contains(r, center), |rect| same_rect(r, rect));
+        let focused = self.focused.is_some_and(matches);
+        let hover = self.hovered.is_some_and(matches);
+        let held = self.pressed.is_some_and(matches);
+        let reduced = self.reduced;
+        let pointer = self.pointer;
+        let control = self.control(key, center);
+        let transform = control.transform((hover, held), pointer, reduced, 0.93);
+        let (h, p) = Self::apply_hover_press(
+            control,
+            (hover, hover && held),
+            [0.140, 0.180, 0.070, 0.140],
+            reduced,
+        );
+        (h, p, focused, transform)
     }
 
     pub(super) fn combo(
@@ -2295,8 +2541,13 @@ impl Feedback {
         key: &str,
         center: (f64, f64),
         open: bool,
-    ) -> (f64, f64, bool, f64) {
-        self.stateful((key, center), [0.160, 0.200, 0.090, 0.160], (open, 0.180))
+    ) -> (f64, f64, bool, f64, ButtonTransform) {
+        self.stateful(
+            (key, center),
+            [0.160, 0.200, 0.090, 0.160],
+            (open, 0.180),
+            0.988,
+        )
     }
 
     pub(super) fn expander(
@@ -2304,16 +2555,27 @@ impl Feedback {
         key: &str,
         center: (f64, f64),
         expanded: bool,
-    ) -> (f64, f64, bool, f64) {
+    ) -> (f64, f64, bool, f64, ButtonTransform) {
         self.stateful(
             (key, center),
             [0.160, 0.200, 0.080, 0.150],
             (expanded, 0.180),
+            0.988,
         )
     }
 
-    pub(super) fn lyrics_row_press(&mut self, key: &str, center: (f64, f64)) -> (f64, f64, bool) {
-        self.hover_press(key, center, [0.160, 0.200, 0.080, 0.160])
+    pub(super) fn lyrics_row_press(
+        &mut self,
+        key: &str,
+        center: (f64, f64),
+    ) -> (f64, ButtonTransform, bool) {
+        let (h, _, focused, _, transform) = self.stateful(
+            (key, center),
+            [0.160, 0.200, 0.080, 0.160],
+            (false, 0.0),
+            0.988,
+        );
+        (h, transform, focused)
     }
 
     pub(super) fn preset(
@@ -2321,8 +2583,13 @@ impl Feedback {
         key: &str,
         center: (f64, f64),
         active: bool,
-    ) -> (f64, f64, bool, f64) {
-        self.stateful((key, center), [0.160, 0.200, 0.080, 0.180], (active, 0.140))
+    ) -> (f64, f64, bool, f64, ButtonTransform) {
+        self.stateful(
+            (key, center),
+            [0.160, 0.200, 0.080, 0.180],
+            (active, 0.140),
+            0.988,
+        )
     }
 
     pub(super) fn swatch(
@@ -2330,11 +2597,12 @@ impl Feedback {
         key: &str,
         center: (f64, f64),
         selected: bool,
-    ) -> (f64, f64, bool, f64) {
+    ) -> (f64, f64, bool, f64, ButtonTransform) {
         self.stateful(
             (key, center),
             [0.160, 0.200, 0.080, 0.150],
             (selected, 0.160),
+            0.94,
         )
     }
 
@@ -2343,17 +2611,22 @@ impl Feedback {
         key: &str,
         center: (f64, f64),
         selected: bool,
-    ) -> (f64, f64, bool, f64) {
+    ) -> (f64, f64, bool, f64, ButtonTransform) {
         self.stateful(
             (key, center),
             [0.160, 0.200, 0.080, 0.150],
             (selected, 0.160),
+            0.94,
         )
     }
 
     pub(super) fn input_box(&mut self, key: &str, center: (f64, f64), focused: bool) -> (f64, f64) {
-        let (hover, _, kb, focus) =
-            self.stateful((key, center), [0.160, 0.200, 0.0, 0.0], (focused, 0.160));
+        let (hover, _, kb, focus, _) = self.stateful(
+            (key, center),
+            [0.160, 0.200, 0.0, 0.0],
+            (focused, 0.160),
+            1.0,
+        );
         (hover, if kb { 1.0 } else { focus })
     }
 
@@ -2387,7 +2660,8 @@ impl Feedback {
         let motion = control
             .slider
             .get_or_insert_with(|| SliderMotion::new(id, target));
-        motion.update_targets(target, (hover, dragging, onscreen), reduced);
+        let progress = drag.map_or(target, |active| active.progress);
+        motion.update_targets(progress, (dragging, onscreen), reduced);
         if let Some(active) = drag {
             motion.apply_drag(active, reduced);
         }
@@ -2413,17 +2687,16 @@ impl SettingsView {
         }
     }
 
+    pub(crate) fn slider_travel([x, y, width, height]: Rect, fraction: f64, pointer: f64) -> Rect {
+        let travel = (width - 37.0).max(1.0);
+        let start = x + 18.5;
+        let offset = pointer - (start + fraction.clamp(0.0, 1.0) * travel);
+        let grab = if offset.abs() <= 18.5 { offset } else { 0.0 };
+        [start + grab, y, travel, height]
+    }
+
     pub fn set_slider_drag(&mut self, drag: Option<(Slider, Rect, f64)>) -> bool {
-        let active = drag.map(|(slider, rect, mouse_x)| {
-            let overflow = if mouse_x < rect[0] {
-                mouse_x - rect[0]
-            } else if mouse_x > rect[0] + rect[2] {
-                mouse_x - (rect[0] + rect[2])
-            } else {
-                0.0
-            };
-            (slider, overflow, rect[2])
-        });
+        let active = drag.map(|(slider, rect, mouse_x)| (slider, mouse_x - rect[0], rect[2]));
         self.feedback.set_slider_drag(active)
     }
 
@@ -2431,12 +2704,45 @@ impl SettingsView {
         self.feedback.release_slider_drag()
     }
 
+    pub(crate) fn pointer_focus(&mut self, rect: Rect) {
+        self.feedback.pointer_focus = Some(rect);
+    }
+
+    pub(crate) fn switch_release_point(&self, rect: Rect, point: (f64, f64)) -> Option<(f64, f64)> {
+        match self.thumb_release(rect, point) {
+            Some(true) => {
+                let center = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+                self.focus_hit(rect).map(|_| center)
+            }
+            Some(false) => None,
+            None => Some(point),
+        }
+    }
+
+    fn thumb_release(&self, rect: Rect, point: (f64, f64)) -> Option<bool> {
+        let start = self.feedback.grab?;
+        if (point.0 - start).abs() < 3.0 {
+            return None;
+        }
+        let control = self
+            .feedback
+            .controls
+            .iter()
+            .find(|c| c.visible && c.switch.is_some() && contains(rect, c.center))?;
+        let thumb = control.switch.as_ref()?;
+        if thumb.step != 20.0 || (start - control.center.0).abs() > 30.0 {
+            return None;
+        }
+        Some((point.0 > control.center.0) != (thumb.home > 0.0))
+    }
+
     pub fn tracking_pointer(&self) -> bool {
         self.feedback.pointer.is_some()
     }
 
     pub fn cancel_control_press(&mut self) -> bool {
-        self.feedback.pressed.take().is_some()
+        let navigation = self.navigation.press(None, None, self.reduced_motion);
+        self.feedback.pressed.take().is_some() || navigation
     }
 
     pub fn begin_locale_transition(&mut self, language: String) {
@@ -2463,11 +2769,16 @@ impl SettingsView {
     }
 
     pub fn control_input(&mut self, point: Option<(f64, f64)>, pressed: Option<Rect>) -> bool {
-        self.feedback.pointer = point;
+        let previous = std::mem::replace(&mut self.feedback.pointer, point);
+        let navigation = self.navigation.press(pressed, point, self.reduced_motion);
         let pressed = pressed.filter(|r| self.feedback.bound(*r));
-        let changed = self.feedback.pressed != pressed;
+        let changed = self.feedback.pressed != pressed
+            || (pressed.is_some() && previous != point && !self.reduced_motion);
+        if self.feedback.pressed != pressed {
+            self.feedback.grab = pressed.and(point).map(|p| p.0);
+        }
         self.feedback.pressed = pressed;
-        self.refresh_hover() || changed
+        self.refresh_hover() || changed || navigation
     }
 
     // The client pointer stays still while a page, row or entrance moves under it.

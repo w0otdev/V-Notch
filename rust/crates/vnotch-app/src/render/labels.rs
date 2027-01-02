@@ -89,10 +89,12 @@ impl<'a> MediaLabels<'a> {
         if opacity <= 0.001 || zoom <= 0.01 {
             return;
         }
-        let w = 26.0 * zoom;
-        let h = 15.0 * zoom;
-        let x = bounds.center.0 - (bounds.half - 6.0) * zoom;
-        let y = bounds.center.1 + (bounds.half - 6.0) * zoom - h;
+        let (sx, sy) = crate::motion::liquid_axes(zoom);
+        let radius = crate::motion::ButtonTransform::scaled(zoom).radius(5.0);
+        let w = 26.0 * sx;
+        let h = 15.0 * sy;
+        let x = bounds.center.0 - (bounds.half - 6.0) * sx;
+        let y = bounds.center.1 + (bounds.half - 6.0) * sy - h;
         let clip = self.viewport.clip(x - 1.0, y - 1.0, (w + 2.0, h + 2.0));
         let Ok(font) = self.fonts.media(self.dpi) else {
             return;
@@ -105,12 +107,12 @@ impl<'a> MediaLabels<'a> {
             opacity: opacity * 0.72,
         };
         let mut canvas = crate::canvas::Canvas { target, font };
-        canvas.fill([x, y, w, h], 5.0 * zoom, [0; 3]);
+        canvas.fill([x, y, w, h], radius, [0; 3]);
         canvas.target.opacity = opacity;
         crate::menu_motion::draw_curved_rim(
             &mut canvas,
             [x, y, w, h],
-            (5.0 * zoom, 0.75),
+            (radius, 0.75),
             (crate::canvas::WHITE, 0.22),
         );
         let _ = canvas.label("PiP", (x + w * 0.5, y + h * 0.5), (9.0, [255; 3]));

@@ -19,6 +19,8 @@ impl Model {
             || m.menu_back_press.moving(now)
             || m.header_hover.moving(now)
             || m.header_press.moving(now)
+            || m.header_button.animating(now)
+            || m.back_button.animating(now)
             || m.chat_motion.moving(now)
             || self.overlay_moving(now, glass)
     }
@@ -31,6 +33,8 @@ impl Model {
             || m.mode_morph_at.is_some_and(|t| now - t < 380.)
             || m.mode_switch_at.is_some_and(|t| now - t < 280.)
             || m.context_menu.as_ref().is_some_and(|c| c.moving(now))
+            || m.closing_context.is_some()
+            || m.closing_provider.is_some()
             || m.morph_snapshot
                 .as_ref()
                 .is_some_and(|(_, t)| now - *t < 260.)
@@ -43,6 +47,27 @@ impl Spotlight {
     pub fn set_notch(&mut self, notch: Option<Notch>) {
         self.scene.frame.notch = notch;
     }
+
+    pub(in super::super) fn set_opening_glass(&mut self, plate: crate::glass::Plate) -> Result<()> {
+        let now = self.now();
+        if matches!(self.scene.frame.motion.phase, Phase::Enter | Phase::Reverse)
+            && self.scene.frame.motion.moving(now)
+            && let Some(surface) = &mut self.scene.frame.surface
+            && surface.renderer.set_opening_glass(plate)
+        {
+            self.session().frame_update().presentation().render(now)?;
+        }
+        Ok(())
+    }
+
+    pub(in super::super) fn take_return_glass(&mut self, dpi: u32) -> Option<crate::glass::Plate> {
+        self.shell.visibility.handoff?;
+        if self.scene.frame.dpi != dpi {
+            return None;
+        }
+        self.scene.frame.surface.as_mut()?.renderer.take_glass()
+    }
+
     fn can_attach_open_snapshot(&self, now: f64) -> bool {
         self.morphs_from_notch()
             && !self.shell.visibility.closing
@@ -80,26 +105,46 @@ impl Spotlight {
 }
 
 impl PanelRender<'_> {
+    pub(super) fn refresh_glass(&mut self, now: f64) -> Result<()> {
+        let pose = self.frame.motion.sample(now);
+        let position = self.frame.position(pose, now);
+        self.sync_glass(pose, position, now)?;
+        let Some(surface) = self.frame.surface.as_mut() else { return Ok(()) };
+        if surface.has_composition()
+            && let Some(glass) = surface.renderer.composition(self.model, pose)
+        {
+            match surface.present_glass((self.host.hwnd, position, 255), &glass, |_| None) {
+                Ok(()) => return Ok(()),
+                Err(error) => crate::media::report(format_args!("Refresh Spotlight glass: {error}")),
+            }
+        }
+        surface.present_spotlight((self.host.hwnd, position), (self.model, pose), now)
+    }
+
     pub(super) fn render(&mut self, now: f64) -> Result<()> {
         let pose = self.frame.motion.sample(now);
+        let position = self.frame.position(pose, now);
         self.model.ear_opacity = self.frame.motion.ears.value(now);
-        self.sync_glass(pose, now)?;
+        self.sync_glass(pose, position, now)?;
         let Some(surface) = &mut self.frame.surface else {
             return Ok(());
         };
-        surface.present_spotlight(
-            (self.host.hwnd, self.frame.origin),
-            (self.model, pose),
-            (now, self.frame.shake),
-        )
+        surface.present_spotlight((self.host.hwnd, position), (self.model, pose), now)
     }
 
     pub(super) fn sync_visual_settings(&mut self) {
         self.model.set_enable_shadow(self.settings.enable_shadow);
         self.model.set_liquid_glass(self.liquid_glass);
         self.model.glass_power = self.settings.liquid_glass.power_factor;
-        if !self.liquid_glass {
+        if !self.liquid_glass || !self.settings.enable_spotlight {
             self.glass.clear(self.frame.surface.as_mut());
+            self.glass.worker = None;
+        } else if self.settings.liquid_glass.use_gpu_refraction {
+            if let Err(error) = self.glass.ensure_worker(self.host.hwnd, true) {
+                crate::media::report(format_args!("Prepare Spotlight glass: {error}"));
+            }
+        } else if self.glass.worker_gpu {
+            self.glass.worker = None;
         }
     }
 
@@ -217,6 +262,7 @@ impl FrameUpdate<'_> {
             self.scene.model.failure.clear();
         }
         self.presentation().prune_transient(now);
+        self.scene.model.advance_closing_menus(now);
         if let Some(menu) = &mut self.scene.model.context_menu {
             menu.advance(now, self.scene.model.reduced);
         }

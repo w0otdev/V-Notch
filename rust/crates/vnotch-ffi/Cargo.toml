@@ -16,6 +16,10 @@ default = ["ffi-exports"]
 ffi-exports = [
     "dep:base64",
     "dep:hidapi",
+    "dep:liquid-rust",
+    "dep:wgpu",
+    "dep:pollster",
+    "dep:bytemuck",
     "dep:postcard",
     "dep:reqwest",
     "dep:sha2",
@@ -38,7 +42,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2 = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
-windows = { workspace = true, optional = true }
+windows = { workspace = true, optional = true, features = ["Win32_Graphics_DirectComposition", "Win32_Graphics_Direct3D12", "Win32_Security"] }
 windows-core = { workspace = true, optional = true }
 windows-sys.workspace = true
 zeroize.workspace = true
@@ -47,6 +51,10 @@ zeroize.workspace = true
 p256.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+liquid-rust = { version = "=0.2.6", optional = true }
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "dx12", "wgsl"], optional = true }
+pollster = { version = "1", optional = true }
+bytemuck = { version = "1.25", optional = true }
 hidapi = { version = "2.6.7", default-features = false, features = ["windows-native"], optional = true }
 
 [lints]

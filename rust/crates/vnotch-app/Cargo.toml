@@ -18,6 +18,7 @@ frame-compare = []
 [dependencies]
 crossbeam-channel.workspace = true
 image.workspace = true
+liquid-rust = "=0.2.6"
 parking_lot.workspace = true
 postcard.workspace = true
 rayon.workspace = true

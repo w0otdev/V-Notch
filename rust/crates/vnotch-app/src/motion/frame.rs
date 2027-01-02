@@ -125,6 +125,10 @@ pub struct Frame {
 }
 
 impl Frame {
+    pub fn media_pivot(&self, width: f64, island: bool) -> (f64, f64) {
+        (width * 0.5 + self.media_x, if island { 74.0 } else { 70.5 })
+    }
+
     pub(super) fn effective_media_widget(&self, playback: &crate::media::Playback) -> bool {
         self.widget || playback.lyrics.display().active()
     }
@@ -154,9 +158,16 @@ impl Frame {
         }
     }
 
+    pub(super) fn morph_from(&mut self, from: &Self, target: (f64, f64, f64), t: f64) {
+        (self.width, self.height, self.radius) =
+            super::liquid_bounds((from.width, from.height, from.radius), target, t);
+    }
+
     pub(super) fn apply_completion_hover(&mut self, hover: f64) {
-        self.width *= 1.0 + 0.004 * hover;
-        self.height *= 1.0 + 0.004 * hover;
+        let (sx, sy) = super::liquid_axes(1.0 + 0.004 * hover);
+        self.width *= sx;
+        self.height *= sy;
+        self.radius *= sx;
         self.compact_hover_dx = 0.0;
         self.glow = 0.0;
     }
@@ -164,8 +175,10 @@ impl Frame {
     pub(super) fn remove_shell_bounce(&mut self) {
         if self.shell_bounce_delta.abs() > 1e-6 {
             let scale = 1.0 + self.shell_bounce_delta;
+            let vertical = super::liquid_axes(scale).0;
             self.width /= scale;
-            self.height /= scale;
+            self.height /= vertical;
+            self.radius /= vertical;
             self.shell_bounce_delta = 0.0;
         }
     }

@@ -327,11 +327,12 @@ impl PopupDispatch<'_> {
         let Some(view) = &self.popup.view else {
             return Ok((InputAction::Handled, PointerRepaint::None));
         };
-        let x = f64::from(msg.pt.x - self.popup.frame.position.x) * 96.
-            / f64::from(self.popup.frame.dpi)
-            - self.output.motion.pose(self.popup.reduced).offset;
-        let y = f64::from(msg.pt.y - self.popup.frame.position.y) * 96.
-            / f64::from(self.popup.frame.dpi);
+        let scale = f64::from(self.popup.frame.dpi) / 96.;
+        let pose = self.output.motion.pose(self.popup.reduced);
+        let (x, y) = pose.local_point((
+            f64::from(msg.pt.x - self.popup.frame.position.x) / scale,
+            f64::from(msg.pt.y - self.popup.frame.position.y) / scale,
+        ));
         let hit = view.layout.hit(x, y);
         let caret = (msg.message == WM_MOUSEMOVE && self.output.panel.pressed == Some(Hit::Output))
             .then(|| view.layout.caret(x, y))
@@ -339,6 +340,7 @@ impl PopupDispatch<'_> {
         if msg.message == WM_MOUSEMOVE {
             self.popup.track.track_and_cursor(self.popup.hwnd, hit)?;
         }
+        self.output.panel.interaction.pointer = Some((x, y));
         let prev_hover = self.output.panel.hover;
         self.output.panel.hover = self
             .popup
@@ -348,7 +350,10 @@ impl PopupDispatch<'_> {
         self.dispatch_pointer(
             msg,
             (hit, (x, y), caret),
-            (self.output.panel.hover != prev_hover, drag_repaint),
+            (
+                self.output.panel.hover != prev_hover || self.output.panel.pressed.is_some(),
+                drag_repaint,
+            ),
         )
     }
 }

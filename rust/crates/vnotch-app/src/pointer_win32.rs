@@ -24,7 +24,6 @@ impl PointerEvent<'_> {
         if host.probe
             || !host.surface.renderer.live_glass()
             || host.visibility.hidden()
-            || !data.liquid_glass.use_gpu_refraction
             || !data.notch_style.eq_ignore_ascii_case("liquidglass")
         {
             return;
@@ -325,6 +324,10 @@ impl PointerEvent<'_> {
         if host.clipboard.active && !host.view.running() {
             return Ok(host.tray_session().tray_release(msg, now));
         }
+        if host.view.mixer.holding_button() {
+            host.view.mixer.release(now);
+            return Ok(true);
+        }
         if host.view.mixer.dragging() {
             host.view.mixer.release(now);
             if msg.message == WM_LBUTTONUP {
@@ -408,6 +411,9 @@ impl PointerEvent<'_> {
         if host.view.completion_ready(now) {
             let slot = point.and_then(|pt| host.view.completion_hit(pt, now));
             host.view.completion_actions.hover(slot, now, reduced);
+            if let Some(point) = point {
+                host.view.completion_actions.drag(point);
+            }
             return true;
         }
         changed |= host
@@ -470,10 +476,17 @@ impl PointerEvent<'_> {
             Some(id @ (2 | 3)) => {
                 if msg.message == WM_LBUTTONDOWN {
                     chrome_win32::press_tab(host, msg, now);
+                } else {
+                    host.view
+                        .controls
+                        .trigger_press(id, now, host.reduced_motion);
                 }
                 host.activate_control(id, now)
             }
             Some(4) if msg.message == WM_RBUTTONDOWN => {
+                host.view
+                    .controls
+                    .trigger_press(4, now, host.reduced_motion);
                 host.activate_page_button(PageButton::Settings, now)?;
                 Ok(true)
             }

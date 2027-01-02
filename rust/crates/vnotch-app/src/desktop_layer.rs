@@ -1087,7 +1087,7 @@ pub(super) struct Layer {
     status_until: Option<Instant>,
 }
 
-fn place_window(hwnd: HWND, anchor: HWND) -> io::Result<()> {
+pub(super) fn place_window(hwnd: HWND, anchor: HWND) -> io::Result<()> {
     // SAFETY: Only the UI thread changes its own HWND. Keep focus, bounds
     // and visibility, including an independently hidden fullscreen notch.
     let moved = unsafe {

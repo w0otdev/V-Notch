@@ -76,6 +76,7 @@ fn sync_monitor(window: &mut Preview) -> Result<()> {
 
 fn sync_glass(window: &mut Preview, frame: &Frame, center: POINT, now: f64) {
     if window.probe
+        || window.panels.notch.in_spotlight()
         || !window.surface.renderer.live_glass()
         || !window.visibility.visible_on_screen()
         || !window
@@ -96,11 +97,19 @@ fn sync_glass(window: &mut Preview, frame: &Frame, center: POINT, now: f64) {
             (center, now),
         )
         .and_then(|request| {
-            window.workers.glass.update(
-                (window.hwnd, &mut window.surface.renderer),
-                &request,
-                (frame, &window.view),
-            )
+            let renderer = &mut window.surface.renderer;
+            let mut returning = window
+                .panels
+                .spotlight
+                .as_mut()
+                .and_then(|host| host.take_return_glass(renderer.dpi));
+            if let Some(plate) = returning.as_mut() {
+                plate.prepare_notch()?;
+            }
+            window
+                .workers
+                .glass
+                .update((window.hwnd, renderer), &request, returning)
         });
     if let Err(error) = result {
         crate::media::report(format_args!("Glass configuration: {error}"));
@@ -108,12 +117,11 @@ fn sync_glass(window: &mut Preview, frame: &Frame, center: POINT, now: f64) {
     }
 }
 
-fn present(window: &mut Preview, frame: &Frame, pose: &FramePose, now: f64) -> Result<()> {
-    let started = Instant::now();
-    window.workers.glass.presented();
+fn draw_surface(window: &mut Preview, frame: &Frame, now: f64) -> Result<()> {
     if let Some(startup) = &mut window.startup.animation
         && startup.blocked(now)
     {
+        window.surface.renderer.materialize_glass()?;
         window
             .surface
             .renderer
@@ -131,8 +139,28 @@ fn present(window: &mut Preview, frame: &Frame, pose: &FramePose, now: f64) -> R
             (window.startup.active(), now),
         )?;
     }
+    Ok(())
+}
+
+fn present(window: &mut Preview, frame: &Frame, pose: &FramePose, now: f64) -> Result<()> {
+    let started = Instant::now();
+    window.workers.glass.presented();
+    draw_surface(window, frame, now)?;
     let opacity = pose.opacity(&window.view, window.startup.active(), now);
-    window.surface.present(window.hwnd, pose.center, opacity)?;
+    if let Err(error) = window
+        .surface
+        .present(window.hwnd, pose.center, opacity, frame)
+    {
+        if !window.surface.renderer.has_composed_glass() {
+            return Err(error);
+        }
+        crate::media::report(format_args!("Present notch glass: {error}"));
+        window.surface.renderer.materialize_glass()?;
+        draw_surface(window, frame, now)?;
+        window
+            .surface
+            .present(window.hwnd, pose.center, opacity, frame)?;
+    }
     let frame_elapsed = started.elapsed();
     window.finish_visibility_hide(now);
     if window.desktop_layer.presented(window.hwnd, now) {
@@ -162,15 +190,22 @@ fn paint_popups(window: &mut Preview, frame: &Frame, now: f64) -> Result<()> {
     let _ = window
         .panels
         .advance_settings_dialog(&mut window.view, now)?;
+    let pending = window.panels.settings_write_pending();
     if let Some(menu) = window.panels.system_menu.as_mut()
-        && menu.finished_after_paint(now, &mut window.clicks.popup)?
+        && menu.finished_after_paint(
+            now,
+            (&window.view.settings, window.reduced_motion, pending),
+            window.surface.renderer.live_glass(),
+            &mut window.clicks.popup,
+        )?
     {
         window.close_system_menu();
     }
     window.status_menus().paint_power(frame, now)?;
     window.status_menus().paint_bluetooth(frame, now)?;
     window.with_status_menu(now, |menus| menus.paint_display(frame, now))?;
-    window.status_menus().paint_network(frame, now)
+    let start = window.clock.frame_start;
+    window.status_menus().paint_network(frame, now, start)
 }
 
 fn apply_frame_overlays(window: &mut Preview, frame: &mut Frame, now: f64) {
@@ -201,7 +236,11 @@ pub(super) fn prepare_frame(window: &mut Preview, now: f64) -> Result<Frame> {
     let greeting = window.startup.animation.as_ref().is_some_and(|startup| {
         startup.apply(&mut frame, (&window.view.settings, window.view.island), now)
     });
-    if !greeting && (window.present_quotas(now)? || window.present_note_reminder(now)?) {
+    if !greeting
+        && (window.present_quotas(now)?
+            || window.present_note_reminder(now)?
+            || window.present_deferred_notification(now)?)
+    {
         frame = window.view.frame(now);
     }
     apply_frame_overlays(window, &mut frame, now);
@@ -258,7 +297,6 @@ fn sync_spotlight_bounds(window: &mut Preview, frame: &Frame) {
 }
 
 fn update_frame(window: &mut Preview, now: f64) -> Result<Frame> {
-    window.receive_glass();
     window.view.playback.receive_canvas(now);
     window.panels.last_now = now;
     sync_monitor(window)?;
@@ -287,6 +325,7 @@ pub(super) fn paint(window: &mut Preview, now: f64) -> Result<()> {
         window.banner_session().clear_banner();
     }
     let pose = sample_pose(window, &frame, offset, now);
+    window.receive_glass();
     sync_glass(window, &frame, pose.center, now);
     let blocked = window.panels.notch.returning(now);
     WINDOW_INPUT.with(|input| input.handoff_blocked.set(blocked));

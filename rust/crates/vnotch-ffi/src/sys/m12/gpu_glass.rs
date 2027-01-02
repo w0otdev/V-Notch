@@ -28,20 +28,21 @@ use windows::Win32::Graphics::Direct3D9::{
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET,
     D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_BUFFER_DESC, D3D11_CONTEXT_TYPE_ALL,
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CULL_NONE,
-    D3D11_FENCE_FLAG_NONE, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FLOAT32_MAX,
-    D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_QUERY_DESC,
-    D3D11_QUERY_EVENT, D3D11_QUERY_OCCLUSION, D3D11_RASTERIZER_DESC, D3D11_SAMPLER_DESC,
-    D3D11_SDK_VERSION, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-    D3D11_USAGE_STAGING, D3D11_VIEWPORT, D3D11CreateDevice, ID3D11Buffer, ID3D11Device,
-    ID3D11Device5, ID3D11DeviceContext, ID3D11DeviceContext1, ID3D11DeviceContext3,
-    ID3D11DeviceContext4, ID3D11Fence, ID3D11Multithread, ID3D11PixelShader, ID3D11Query,
-    ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
-    ID3D11Texture2D, ID3D11VertexShader,
+    D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CULL_NONE, D3D11_FENCE_FLAG_NONE, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+    D3D11_FLOAT32_MAX, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_QUERY_OCCLUSION,
+    D3D11_RASTERIZER_DESC, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_TEXTURE_ADDRESS_CLAMP,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_USAGE_STAGING,
+    D3D11_VIEWPORT, D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11Device5,
+    ID3D11DeviceContext, ID3D11DeviceContext1, ID3D11DeviceContext3, ID3D11DeviceContext4,
+    ID3D11Fence, ID3D11Multithread, ID3D11PixelShader, ID3D11Query, ID3D11RasterizerState,
+    ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
+    ID3D11VertexShader,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION_IDENTITY,
-    DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_MODE_ROTATION_IDENTITY, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED,
@@ -56,7 +57,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::SystemInformation::GetTickCount64;
-use windows::Win32::System::Threading::{ResetEvent, WaitForSingleObject};
+use windows::Win32::System::Threading::{ResetEvent, SetEvent, WaitForSingleObject};
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
@@ -71,6 +72,10 @@ use super::window_backdrop::{
     TextureRegion, WindowCaptureCache, configure_capture_session, ensure_mta,
     request_borderless_once,
 };
+
+#[path = "glass_composition.rs"]
+mod composition;
+pub use composition::{CompositionFrame, CompositionLayout, CompositionPresenter, LensSampling, LiquidLens, LensGeometry};
 
 type ShaderLensConstants = [[f32; 4]; 32];
 type AdapterCache = Mutex<Vec<(LUID, Weak<GlassDevice>)>>;
@@ -109,23 +114,23 @@ const fn rounded_up_bucket(val: u32, align: u32) -> u32 {
     val.div_ceil(align) * align
 }
 
-fn dual_kawase_levels(blur: f32) -> (f32, usize) {
-    let eff = if blur < 1.0 {
-        blur * blur * ((1.0f32 / 28.0).powf(0.55) * 28.0)
-    } else {
-        ((blur / 28.0).powf(0.55) * 28.0).clamp(0.0, 60.0)
-    };
-    let levels = if eff == 0.0 {
-        0
-    } else {
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "ceil(log2(<=60)) is in 1..=6"
-        )]
-        let raw = eff.max(1.0).log2().ceil() as i32;
-        usize::try_from(raw.clamp(1, 5)).unwrap_or(1)
-    };
-    (eff, levels)
+const MAX_BLUR_LEVELS: usize = 7;
+type PyramidAxis = [u32; MAX_BLUR_LEVELS + 1];
+
+fn dual_kawase_levels(sigma: f32) -> (f32, usize) {
+    const DOWNSAMPLE_VARIANCE: f32 = 0.75;
+    const CUBIC_VARIANCE: f32 = 1.0 / 3.0;
+    const LEVEL_VARIANCE: f32 = DOWNSAMPLE_VARIANCE + 4.0 * CUBIC_VARIANCE;
+    if sigma <= 0.0 {
+        return (0.0, 0);
+    }
+    let mut variance = sigma * sigma;
+    let mut levels = 1;
+    while variance > LEVEL_VARIANCE && levels < MAX_BLUR_LEVELS {
+        variance = (variance - LEVEL_VARIANCE) * 0.25;
+        levels += 1;
+    }
+    ((variance / LEVEL_VARIANCE).min(1.0), levels)
 }
 
 /// Native frame geometry + 32x4 lens register payload matching `VnGpuFrame` (536 bytes).
@@ -465,7 +470,7 @@ impl CrossAdapterOutput {
             ..*output
         };
         let (mut readback, mut upload) = (None, None);
-        // SAFETY: the staging texture uses the output's dimensions and BGRA format.
+        // SAFETY: the staging texture matches the output dimensions and pixel format.
         unsafe {
             renderer.CreateTexture2D(&raw const desc, None, Some(&raw mut readback))?;
             if let Some(presenter) = presenter {
@@ -503,22 +508,16 @@ impl CrossAdapterOutput {
     fn with_readback(
         &self,
         context: &ID3D11DeviceContext,
+        map_flags: u32,
         copy: impl FnOnce(&D3D11_MAPPED_SUBRESOURCE) -> HRESULT,
     ) -> HRESULT {
         let Some(rb) = &self.readback else {
             return E_FAIL;
         };
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        // SAFETY: maps readback texture with `DO_NOT_WAIT`.
-        let map_res = unsafe {
-            context.Map(
-                rb,
-                0,
-                D3D11_MAP_READ,
-                D3D11_MAP_FLAG_DO_NOT_WAIT.0.cast_unsigned(),
-                Some(&raw mut mapped),
-            )
-        };
+        // SAFETY: the staging texture permits CPU reads and stays mapped until the copy returns.
+        let map_res =
+            unsafe { context.Map(rb, 0, D3D11_MAP_READ, map_flags, Some(&raw mut mapped)) };
         if let Err(err) = map_res {
             return if err.code() == DXGI_ERROR_WAS_STILL_DRAWING {
                 S_FALSE
@@ -541,7 +540,10 @@ impl CrossAdapterOutput {
         let Some(up) = &self.upload else {
             return E_FAIL;
         };
-        let copy_hr = self.with_readback(context, |mapped| copy_mapped_to_d3d9(up, mapped, region));
+        let flags = D3D11_MAP_FLAG_DO_NOT_WAIT.0.cast_unsigned();
+        let copy_hr = self.with_readback(context, flags, |mapped| {
+            copy_mapped_to_d3d9(up, mapped, region)
+        });
         if copy_hr != S_OK {
             return copy_hr;
         }
@@ -560,6 +562,24 @@ unsafe fn copy_mapped_rows(
     row_bytes: usize,
     rows: usize,
 ) -> HRESULT {
+    if row_bytes == 0 || pixels.len() / row_bytes < rows {
+        return E_FAIL;
+    }
+    // SAFETY: the caller validated the source rectangle for the mapped texture.
+    unsafe {
+        visit_mapped_rows(mapped, row_bytes, rows, |index, source| {
+            let start = index * row_bytes;
+            pixels[start..start + row_bytes].copy_from_slice(source);
+        })
+    }
+}
+
+unsafe fn visit_mapped_rows(
+    mapped: &D3D11_MAPPED_SUBRESOURCE,
+    row_bytes: usize,
+    rows: usize,
+    mut write: impl FnMut(usize, &[u8]),
+) -> HRESULT {
     let pitch = mapped.RowPitch as usize;
     if mapped.pData.is_null()
         || pitch < row_bytes
@@ -569,12 +589,12 @@ unsafe fn copy_mapped_rows(
     {
         return E_FAIL;
     }
-    for (index, row) in pixels.chunks_exact_mut(row_bytes).take(rows).enumerate() {
+    for index in 0..rows {
         // SAFETY: each read lies within one mapped row and excludes pitch padding.
         let source = unsafe {
             std::slice::from_raw_parts(mapped.pData.cast::<u8>().add(index * pitch), row_bytes)
         };
-        row.copy_from_slice(source);
+        write(index, source);
     }
     S_OK
 }
@@ -786,10 +806,15 @@ impl WindowBackdropGpu {
     }
 }
 
+fn report_glass_error(message: &str, error: &windows::core::Error) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "Liquid Glass {message}: {error}");
+}
+
 struct OwnedWinHandle(HANDLE);
-// SAFETY: kernel event handles are synchronized by Win32.
+// SAFETY: Win32 kernel handles are process-wide and can move between threads.
 unsafe impl Send for OwnedWinHandle {}
-// SAFETY: kernel event handles may be waited/signaled across threads.
+// SAFETY: Win32 synchronizes access and only the owner closes the handle.
 unsafe impl Sync for OwnedWinHandle {}
 
 impl OwnedWinHandle {
@@ -804,11 +829,61 @@ impl OwnedWinHandle {
 impl Drop for OwnedWinHandle {
     fn drop(&mut self) {
         if !self.is_null() && !cfg!(miri) {
-            // SAFETY: owns a Win32 event handle created by `CreateEventW`.
+            // SAFETY: owns a Win32 event or a D3D12 shared NT handle.
             unsafe {
                 let _ = CloseHandle(self.0);
             }
         }
+    }
+}
+
+/// Shared auto-reset event for WGC arrivals and interrupted backdrop waits.
+#[derive(Clone)]
+pub struct WindowFrameWake(Arc<OwnedWinHandle>);
+
+impl WindowFrameWake {
+    /// Creates an independent event for one backdrop consumer.
+    ///
+    /// # Errors
+    /// Returns the system error if the event cannot be created.
+    pub fn new() -> std::io::Result<Self> {
+        let event = create_auto_event();
+        if event.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self(Arc::new(event)))
+    }
+
+    pub(super) fn register(&self, readers: &mut Vec<Self>) {
+        readers.retain(|e| Arc::strong_count(&e.0) > 1);
+        if !readers.iter().any(|e| Arc::ptr_eq(&self.0, &e.0)) {
+            readers.push(self.clone());
+        }
+    }
+
+    /// Interrupts the capture worker when the requested viewport changes.
+    ///
+    /// # Errors
+    /// Returns the system error if signaling the event fails.
+    pub fn notify(&self) -> std::io::Result<()> {
+        // SAFETY: The shared owner keeps the event open through SetEvent.
+        unsafe { SetEvent(self.0.0) }.map_err(std::io::Error::other)
+    }
+
+    /// Returns true if an arrival or an interrupt preceded the deadline.
+    ///
+    /// # Errors
+    /// Returns the system error if waiting on the event fails.
+    pub fn wait(&self, timeout: Duration) -> std::io::Result<bool> {
+        let millis = u32::try_from(timeout.as_nanos().div_ceil(1_000_000))
+            .unwrap_or(u32::MAX)
+            .min(u32::MAX - 1);
+        // SAFETY: The shared owner keeps the auto-reset event open throughout the wait.
+        let status = unsafe { WaitForSingleObject(self.0.0, millis) };
+        if status == WAIT_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(status != WAIT_TIMEOUT)
     }
 }
 
@@ -986,9 +1061,11 @@ pub struct GpuGlass {
     fence_result: i32,
     output: [SharedTarget; 3],
     cross_adapter: CrossAdapterOutput,
+    shared_capture: Option<composition::SharedCapture>,
+    lens_readback_size: Option<(i32, i32)>,
     upload: UploadTracking,
     window_backdrop: Option<WindowBackdropGpu>,
-    window_frame_wake: OwnedWinHandle,
+    window_frame_wake: Arc<OwnedWinHandle>,
     output_desc: DXGI_OUTPUT_DESC,
     monitor: HMONITOR,
     width: i32,
@@ -1152,11 +1229,13 @@ impl GpuGlass {
             completion_event: OwnedWinHandle::null(),
             fence_value: 0,
             fence_result: E_NOINTERFACE.0,
+            shared_capture: None,
             output,
             cross_adapter,
+            lens_readback_size: None,
             upload: UploadTracking::dirty_default(),
             window_backdrop: None,
-            window_frame_wake: create_auto_event(),
+            window_frame_wake: Arc::new(create_auto_event()),
             output_desc: DXGI_OUTPUT_DESC::default(),
             monitor: HMONITOR::default(),
             width: 0,
@@ -1186,6 +1265,14 @@ impl GpuGlass {
         self.window_frame_wake.0.0 as isize
     }
 
+    /// An interruptible wait for the next captured window frame when composition is idle.
+    #[must_use]
+    pub fn window_frame_signal(&self) -> Option<WindowFrameWake> {
+        let wb = self.window_backdrop.as_ref()?;
+        (wb.valid && !wb.pending && wb.cache.has_entries() && !self.window_frame_wake.is_null())
+            .then(|| WindowFrameWake(Arc::clone(&self.window_frame_wake)))
+    }
+
     /// Reads current pipeline diagnostics and resets the `capture_frames` delta counter.
     #[must_use]
     pub fn diagnostics(&mut self) -> GpuDiagnosticsData {
@@ -1198,6 +1285,15 @@ impl GpuGlass {
             fence_hresult: self.fence_result,
             consumer_stalls: self.track.consumer_stalls,
             capture_frames_delta: delta,
+        }
+    }
+
+    /// Limits the final layered lens draw and staging copy to the requested crop including bleed.
+    pub fn set_lens_readback_size(&mut self, (width, height): (i32, i32)) {
+        let size = (width > 0 && height > 0).then_some((width, height));
+        if self.lens_readback_size != size {
+            self.lens_readback_size = size;
+            self.state.set(FrameRenderState::HAS_RENDERED, false);
         }
     }
 
@@ -1224,6 +1320,9 @@ impl GpuGlass {
         let cmds = Arc::clone(&self.shared_device);
         let _guard = cmds.commands.lock();
         self.state.set(FrameRenderState::PENDING, false);
+        if let Some(bridge) = &mut self.shared_capture {
+            bridge.discard();
+        }
         self.reset_capture();
         self.track.pyramid.clear();
         self.track.reconstruction.clear();
@@ -1339,16 +1438,17 @@ impl GpuGlass {
             self.reset_capture();
         }
         self.maybe_shrink_work_targets(frame);
-        let Some(stride_u32) = u32::try_from(stride).ok() else {
-            return E_FAIL.0;
-        };
-        if !self.prepare_and_upload_pixels(frame, pixels, (stride, stride_u32)) {
+        if !self.prepare_and_upload_pixels(frame, pixels, stride) {
             return E_FAIL.0;
         }
         self.upload.set(UploadTracking::ACTIVE, true);
         if !desktop_pending {
             return self.finish_pixel_upload(frame);
         }
+        self.upload_while_desktop_pending(frame)
+    }
+
+    fn upload_while_desktop_pending(&mut self, frame: &GpuFrame) -> i32 {
         let texture = self.cap.desktop_texture.take();
         let view = self.cap.desktop_view.take();
         let output = self.output_desc;
@@ -1368,35 +1468,41 @@ impl GpuGlass {
         &mut self,
         frame: &GpuFrame,
         pixels: &[u8],
-        stride: (usize, u32),
+        stride: usize,
     ) -> bool {
         let (Ok(fw), Ok(fh)) = (u32::try_from(frame.width), u32::try_from(frame.height)) else {
             return false;
         };
         let size_changed = fw != self.upload.width
             || fh != self.upload.height
-            || !self.upload.has(UploadTracking::HAS_HASH)
-            || self.upload.target.texture.is_none();
-        let caller_same = (frame.refract & 4) != 0
+            || self.upload.target.srv.is_none();
+        if (frame.refract & 4) != 0
             && self.upload.has(UploadTracking::MATCHES_SUBMITTED)
-            && !size_changed;
-        let hash = if caller_same {
-            self.upload.hash
-        } else {
-            hash_pixel_rows(pixels, frame.width, frame.height, stride.0)
-        };
-        let mut differs = size_changed || hash != self.upload.hash;
+            && !size_changed
+        {
+            return true;
+        }
+        let hash = ((frame.refract & 2) == 0)
+            .then(|| hash_pixel_rows(pixels, frame.width, frame.height, stride));
+        let mut differs = size_changed
+            || !self.upload.has(UploadTracking::HAS_HASH)
+            || hash != Some(self.upload.hash);
         if (fw > self.upload.target.width || fh > self.upload.target.height)
             && !self.grow_upload_target(fw, fh, &mut differs)
         {
             return false;
         }
         if differs {
-            self.upload_subresource((fw, fh), pixels, stride.1);
-            self.upload.hash = hash;
+            let written = self.shared_device.upload_subresource(&self.upload.target, (fw, fh), pixels, stride);
+            if !written {
+                self.upload.reset();
+                self.state.set(FrameRenderState::SOURCE_DIRTY, true);
+                return false;
+            }
+            self.upload.hash = hash.unwrap_or_default();
             self.upload.width = fw;
             self.upload.height = fh;
-            self.upload.set(UploadTracking::HAS_HASH, true);
+            self.upload.set(UploadTracking::HAS_HASH, hash.is_some());
             self.upload.set(UploadTracking::DIRTY, true);
             self.upload.set(UploadTracking::MATCHES_SUBMITTED, false);
             self.track.capture_frames += 1;
@@ -1409,7 +1515,8 @@ impl GpuGlass {
         let max_h = u32::try_from(self.height).unwrap_or(1);
         let bw = max_w.min(self.upload.target.width.max(rounded_up_bucket(fw, 128)));
         let bh = max_h.min(self.upload.target.height.max(rounded_up_bucket(fh, 64)));
-        let Ok(target) = self.make_target(bw, bh, DXGI_FORMAT_B8G8R8A8_UNORM) else {
+        let dims = (bw, bh);
+        let Ok(target) = self.shared_device.make_texture(dims, DXGI_FORMAT_B8G8R8A8_UNORM, true) else {
             return false;
         };
         self.upload.target = target;
@@ -1417,34 +1524,64 @@ impl GpuGlass {
         true
     }
 
-    fn upload_subresource(&self, (fw, fh): (u32, u32), pixels: &[u8], stride_u32: u32) {
-        let Some(ref tex) = self.upload.target.texture else {
-            return;
+}
+
+impl GlassDevice {
+    fn upload_subresource(&self, target: &Target, (fw, fh): (u32, u32), pixels: &[u8], stride: usize) -> bool {
+        let Some(ref resource) = target.texture else {
+            return false;
         };
-        let region = D3D11_BOX {
-            left: 0,
-            top: 0,
-            front: 0,
-            right: fw,
-            bottom: fh,
-            back: 1,
-        };
-        // SAFETY: updates `[0..fw, 0..fh]` subresource from validated slice `pixels`.
-        unsafe {
-            self.context.UpdateSubresource(
-                tex,
-                0,
-                Some(&raw const region),
-                pixels.as_ptr().cast(),
-                stride_u32,
-                0,
-            );
+        if fw > target.width || fh > target.height
+            || !valid_bgra_layout(fw.cast_signed(), fh.cast_signed(), stride, pixels.len())
+        {
+            return false;
         }
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: the dynamic upload resource is mapped under the device commands lock.
+        unsafe {
+            if self
+                .context
+                .Map(
+                    resource,
+                    0,
+                    D3D11_MAP_WRITE_DISCARD,
+                    0,
+                    Some(&raw mut mapped),
+                )
+                .is_err()
+            {
+                return false;
+            }
+        }
+        let bytes = fw as usize * 4;
+        let pitch = mapped.RowPitch as usize;
+        let valid = !mapped.pData.is_null() && pitch >= bytes;
+        if valid && bytes == stride && bytes == pitch {
+            // SAFETY: dimensions and source length are checked above and rows have no padding.
+            unsafe { std::ptr::copy_nonoverlapping(pixels.as_ptr(), mapped.pData.cast::<u8>(), bytes * fh as usize) };
+        } else if valid {
+            for (y, row) in pixels.chunks(stride).take(fh as usize).enumerate() {
+                // SAFETY: validated source rows and the mapped texture cover the active dimensions.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        row.as_ptr(),
+                        mapped.pData.cast::<u8>().add(y * pitch),
+                        bytes,
+                    );
+                }
+            }
+        }
+        // SAFETY: the successful map above is paired with this unmap.
+        unsafe { self.context.Unmap(resource, 0) };
+        valid
     }
 
+}
+
+impl GpuGlass {
     fn finish_pixel_upload(&mut self, frame: &GpuFrame) -> i32 {
-        let tex_changed = self.cap.desktop_texture.as_ref().map(Interface::as_raw)
-            != self.upload.target.texture.as_ref().map(Interface::as_raw);
+        let tex_changed = self.cap.desktop_view.as_ref().map(Interface::as_raw)
+            != self.upload.target.srv.as_ref().map(Interface::as_raw);
         if tex_changed {
             self.upload.set(UploadTracking::DIRTY, true);
         }
@@ -1593,6 +1730,18 @@ impl GpuGlass {
     /// Copy a completed top-left crop to tightly packed BGRA bytes for a layered window.
     /// Returns `S_FALSE` if the worker should retry later, without blocking the UI.
     pub fn read_bgra(&mut self, width: i32, height: i32, pixels: &mut [u8]) -> i32 {
+        let hr = self.read_rgba(width, height, pixels);
+        if hr == S_OK.0 {
+            let len = width.cast_unsigned() as usize * height.cast_unsigned() as usize * 4;
+            for px in pixels[..len].as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
+        }
+        hr
+    }
+
+    /// Copies the completed layered window crop in native RGBA order.
+    pub fn read_rgba(&mut self, width: i32, height: i32, pixels: &mut [u8]) -> i32 {
         let ready = self.completion_ready();
         if ready != S_OK.0 {
             return ready;
@@ -1607,11 +1756,13 @@ impl GpuGlass {
         }
         let rows = height.cast_unsigned() as usize;
         let _guard = self.shared_device.commands.lock();
-        let hr = self.cross_adapter.with_readback(&self.context, |mapped| {
-            // SAFETY: the completed copy covers the pending rectangle and both
-            // crop dimensions and destination size were checked above.
-            unsafe { copy_mapped_rows(mapped, pixels, row_bytes, rows) }
-        });
+        let hr = self
+            .cross_adapter
+            .with_readback(&self.context, 0, |mapped| {
+                // SAFETY: the completed copy covers the pending rectangle and both
+                // crop dimensions and destination size were checked above.
+                unsafe { copy_mapped_rows(mapped, pixels, row_bytes, rows) }
+            });
         if hr == S_OK {
             self.state.set(FrameRenderState::PENDING, false);
         }
@@ -1850,7 +2001,18 @@ impl GpuGlass {
         h: u32,
         format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
     ) -> windows::core::Result<Target> {
-        let desc = D3D11_TEXTURE2D_DESC {
+        self.shared_device.make_texture((w, h), format, false)
+    }
+}
+
+impl GlassDevice {
+    fn make_texture(
+        &self,
+        (w, h): (u32, u32),
+        format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+        upload: bool,
+    ) -> windows::core::Result<Target> {
+        let mut desc = D3D11_TEXTURE2D_DESC {
             Width: w.max(1),
             Height: h.max(1),
             MipLevels: 1,
@@ -1867,16 +2029,31 @@ impl GpuGlass {
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
+        if upload {
+            desc.Usage = D3D11_USAGE_DYNAMIC;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE.0.cast_unsigned();
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE.0.cast_unsigned();
+        }
+        self.create_texture_views(&desc, upload)
+    }
+
+    fn create_texture_views(
+        &self,
+        desc: &D3D11_TEXTURE2D_DESC,
+        upload: bool,
+    ) -> windows::core::Result<Target> {
         let (mut tex, mut srv, mut rtv) = (None, None, None);
-        // SAFETY: creates default-pool RT/SRV texture + views.
+        // SAFETY: the requested views match the texture's bind flags.
         unsafe {
             self.device
-                .CreateTexture2D(&raw const desc, None, Some(&raw mut tex))?;
+                .CreateTexture2D(desc, None, Some(&raw mut tex))?;
             if let Some(ref t) = tex {
                 self.device
                     .CreateShaderResourceView(t, None, Some(&raw mut srv))?;
-                self.device
-                    .CreateRenderTargetView(t, None, Some(&raw mut rtv))?;
+                if !upload {
+                    self.device
+                        .CreateRenderTargetView(t, None, Some(&raw mut rtv))?;
+                }
             }
         }
         Ok(Target {
@@ -1888,16 +2065,26 @@ impl GpuGlass {
         })
     }
 
+}
+
+impl GpuGlass {
     fn draw_pass(
         &self,
-        inputs: (&TextureInput<'_>, &TextureInput<'_>),
+        inputs: (
+            &TextureInput<'_>,
+            &TextureInput<'_>,
+            Option<TextureInput<'_>>,
+        ),
         (dest, viewport): (Option<&ID3D11RenderTargetView>, (f32, f32, u32, u32)),
         (shader, data): (&ID3D11PixelShader, &mut ShaderConstants),
     ) {
         let _guard = self.shared_device.commands.lock();
-        let (src, detail) = inputs;
+        let (src, detail, frost) = inputs;
         set_region(&mut data.source_region, src);
         set_region(&mut data.detail_region, detail);
+        if let Some(level) = &frost {
+            set_region(&mut data.pass, level);
+        }
         let vp = D3D11_VIEWPORT {
             TopLeftX: viewport.0,
             TopLeftY: viewport.1,
@@ -1907,26 +2094,33 @@ impl GpuGlass {
             MaxDepth: 1.0,
         };
         let rtv_slice = [dest.cloned()];
-        let srvs = [src.view.cloned(), detail.view.cloned()];
-        self.bind_and_draw_fullscreen(&vp, (&rtv_slice, &srvs), (shader, data));
+        let srvs = [
+            src.view.cloned(),
+            detail.view.cloned(),
+            frost.and_then(|level| level.view.cloned()),
+        ];
+        self.shared_device.bind_and_draw_fullscreen(&self.constants, &vp, (&rtv_slice, &srvs), (shader, data));
     }
+}
 
+impl GlassDevice {
     fn bind_and_draw_fullscreen(
         &self,
+        constants: &ID3D11Buffer,
         vp: &D3D11_VIEWPORT,
         (rtv_slice, srvs): (
             &[Option<ID3D11RenderTargetView>; 1],
-            &[Option<ID3D11ShaderResourceView>; 2],
+            &[Option<ID3D11ShaderResourceView>; 3],
         ),
         (shader, data): (&ID3D11PixelShader, &ShaderConstants),
     ) {
-        let empty: [Option<ID3D11ShaderResourceView>; 2] = [None, None];
-        let cbs = [Some(self.constants.clone())];
-        let smps = [Some(self.shared_device.sampler.clone())];
+        let empty: [Option<ID3D11ShaderResourceView>; 3] = [None, None, None];
+        let cbs = [Some(constants.clone())];
+        let smps = [Some(self.sampler.clone())];
         // SAFETY: binds validated D3D11 pipeline state and draws fullscreen triangle (`Draw(3, 0)`).
         unsafe {
             self.context.UpdateSubresource(
-                &self.constants,
+                constants,
                 0,
                 None,
                 (&raw const *data).cast(),
@@ -1942,11 +2136,11 @@ impl GpuGlass {
             self.context.DSSetShader(None, None);
             self.context.OMSetRenderTargets(Some(rtv_slice), None);
             self.context.RSSetViewports(Some(core::slice::from_ref(vp)));
-            self.context.RSSetState(&self.shared_device.rasterizer);
+            self.context.RSSetState(&self.rasterizer);
             self.context.IASetInputLayout(None);
             self.context
                 .IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            self.context.VSSetShader(&self.shared_device.vertex, None);
+            self.context.VSSetShader(&self.vertex, None);
             self.context.PSSetShader(shader, None);
             self.context.PSSetShaderResources(0, Some(srvs));
             self.context.Draw(3, 0);
@@ -1955,6 +2149,9 @@ impl GpuGlass {
         }
     }
 
+}
+
+impl GpuGlass {
     fn ensure_output(&mut self, frame: &GpuFrame) -> bool {
         let region = RECT {
             left: frame.x,
@@ -2391,6 +2588,47 @@ impl GpuGlass {
         }
     }
 
+    /// Whether the pending frame can be consumed directly by the paired DX12 queue.
+    #[must_use]
+    pub fn has_shared_frame(&self) -> bool {
+        self.shared_capture.as_ref().is_some_and(composition::SharedCapture::pending)
+    }
+
+    fn render_layered_crop(
+        &mut self,
+        f: &GpuFrame,
+        size: (u32, u32),
+    ) -> windows::core::Result<HRESULT> {
+        let mut constants = self.build_shader_constants(f);
+        constants.desktop[3] = 1.;
+        if let Some(bridge) = &mut self.shared_capture {
+            match bridge.begin(size) {
+                Ok(destination) => {
+                    self.run_crop_pass(size, &mut constants, Some(&destination));
+                    self.shared_capture.as_mut().ok_or(E_FAIL)?.publish()?;
+                    (self.track.pending_w, self.track.pending_h) = (f.width, f.height);
+                    self.state.set(FrameRenderState::PENDING, true);
+                    return Ok(S_OK);
+                }
+                Err(error) => {
+                    report_glass_error("shared target unavailable, using staging", &error);
+                    self.shared_capture = None;
+                }
+            }
+        }
+        if !self.acquire_target_slot(size.0, size.1)? {
+            return Ok(S_FALSE);
+        }
+        let slot = &mut self.output[self.track.next_output];
+        slot.initialized = true;
+        (slot.active_w, slot.active_h) = (f.width, f.height);
+        (self.track.pending_w, self.track.pending_h) = (f.width, f.height);
+        let destination = self.output[self.track.next_output].rtv.as_ref().ok_or(E_FAIL)?;
+        self.run_crop_pass(size, &mut constants, Some(destination));
+        self.signal_frame_completion()?;
+        Ok(S_OK)
+    }
+
     fn render_captured(
         &mut self,
         f: &GpuFrame,
@@ -2400,10 +2638,14 @@ impl GpuGlass {
         let _guard = cmds.commands.lock();
         let fw = u32::try_from(f.width).unwrap_or(1);
         let fh = u32::try_from(f.height).unwrap_or(1);
+        if self.presentation_device.is_none() && f.blur == 0. && f.refract & 1 == 0 {
+            return self.render_layered_crop(f, (fw, fh));
+        }
         if !self.acquire_target_slot(fw, fh)? {
             return Ok(S_FALSE);
         }
-        let (effective_blur, levels) = dual_kawase_levels(f.blur);
+        rebuild_source |= self.last_frame.refract & 1 == 0 && self.last_frame.blur == 0.;
+        let (blend, levels) = dual_kawase_levels(f.blur);
         if self.grow_work_targets_if_needed(fw, fh) {
             rebuild_source = true;
         }
@@ -2412,10 +2654,11 @@ impl GpuGlass {
         if rebuild_source {
             self.run_dual_kawase(
                 (fw, fh),
-                (levels, effective_blur),
+                (levels, blend),
                 ((&active_w, &active_h), &mut data),
             );
         }
+        data.lens[18][1] = f.blur;
         self.run_final_refract_or_copy(f, (fw, fh), &mut data)?;
         Ok(S_OK)
     }
@@ -2508,7 +2751,7 @@ impl GpuGlass {
         fw: u32,
         fh: u32,
         levels: usize,
-    ) -> windows::core::Result<([u32; 6], [u32; 6])> {
+    ) -> windows::core::Result<(PyramidAxis, PyramidAxis)> {
         if self.track.pyramid.len() <= levels {
             self.track.pyramid.resize(levels + 1, Target::default());
         }
@@ -2568,22 +2811,28 @@ impl GpuGlass {
     fn run_dual_kawase(
         &self,
         f_wh: (u32, u32),
-        (levels, effective_blur): (usize, f32),
-        ctx: ((&[u32; 6], &[u32; 6]), &mut ShaderConstants),
+        (levels, blend): (usize, f32),
+        ctx: ((&PyramidAxis, &PyramidAxis), &mut ShaderConstants),
     ) {
         let ((active_w, active_h), data) = ctx;
-        self.run_crop_pass(f_wh, data);
-        self.run_downsample_chain((levels, effective_blur), (active_w, active_h), data);
-        self.run_upsample_chain(f_wh, (levels, effective_blur), ((active_w, active_h), data));
+        self.run_crop_pass(f_wh, data, self.track.pyramid[0].rtv.as_ref());
+        self.run_downsample_chain(levels, (active_w, active_h), data);
+        self.run_upsample_chain(f_wh, (levels, blend), ((active_w, active_h), data));
     }
 
-    fn run_crop_pass(&self, (fw, fh): (u32, u32), data: &mut ShaderConstants) {
+    fn run_crop_pass(
+        &self,
+        (fw, fh): (u32, u32),
+        data: &mut ShaderConstants,
+        destination: Option<&ID3D11RenderTargetView>,
+    ) {
         let mut d_desc = D3D11_TEXTURE2D_DESC::default();
         if let Some(ref dt) = self.cap.desktop_texture {
             // SAFETY: reads dimensions of source desktop texture.
             unsafe { dt.GetDesc(&raw mut d_desc) };
         }
         let upload_active = self.upload.has(UploadTracking::ACTIVE);
+        let shader = &self.shared_device.crop;
         let crop_in = TextureInput {
             view: self.cap.desktop_view.as_ref(),
             width: d_desc.Width.max(1),
@@ -2601,26 +2850,26 @@ impl GpuGlass {
         };
         let empty = TextureInput::empty();
         self.draw_pass(
-            (&crop_in, &empty),
-            (self.track.pyramid[0].rtv.as_ref(), (0.0, 0.0, fw, fh)),
-            (&self.shared_device.crop, data),
+            (&crop_in, &empty, None),
+            (destination, (0.0, 0.0, fw, fh)),
+            (shader, data),
         );
     }
 
     fn run_downsample_chain(
         &self,
-        (levels, effective_blur): (usize, f32),
-        (active_w, active_h): (&[u32; 6], &[u32; 6]),
+        levels: usize,
+        (active_w, active_h): (&PyramidAxis, &PyramidAxis),
         data: &mut ShaderConstants,
     ) {
-        data.pass[2] = (effective_blur / 16.0).max(1.0);
+        data.pass[2] = 1.0;
         let empty = TextureInput::empty();
         for i in 1..=levels {
             data.pass[0] = 1.0 / u32_f32(active_w[i - 1]);
             data.pass[1] = 1.0 / u32_f32(active_h[i - 1]);
             let input = self.track.pyramid[i - 1].input(active_w[i - 1], active_h[i - 1]);
             self.draw_pass(
-                (&input, &empty),
+                (&input, &empty, None),
                 (
                     self.track.pyramid[i].rtv.as_ref(),
                     (0.0, 0.0, active_w[i], active_h[i]),
@@ -2633,24 +2882,21 @@ impl GpuGlass {
     fn run_upsample_chain(
         &self,
         (fw, fh): (u32, u32),
-        (levels, effective_blur): (usize, f32),
-        ctx: ((&[u32; 6], &[u32; 6]), &mut ShaderConstants),
+        (levels, blend): (usize, f32),
+        ctx: ((&PyramidAxis, &PyramidAxis), &mut ShaderConstants),
     ) {
         let ((active_w, active_h), data) = ctx;
         if levels == 0 {
             let input = self.track.pyramid[0].input(fw, fh);
             let empty = TextureInput::empty();
             self.draw_pass(
-                (&input, &empty),
+                (&input, &empty, None),
                 (self.track.resolved.rtv.as_ref(), (0.0, 0.0, fw, fh)),
                 (&self.shared_device.resolve, data),
             );
             return;
         }
-        let upper = u32_f32(1u32 << levels);
-        let lower = if levels == 1 { 0.0 } else { upper * 0.5 };
-        let frac = ((effective_blur - lower) / (upper - lower).max(1.0)).clamp(0.0, 1.0);
-        let blend = frac * frac * (3.0 - 2.0 * frac);
+        data.pass[2] = 0.5;
         for i in (1..=levels).rev() {
             data.pass[3] = if i == levels { blend } else { 1.0 };
             self.run_upsample_level(i, levels, (active_w, active_h, data));
@@ -2661,7 +2907,7 @@ impl GpuGlass {
         &self,
         i: usize,
         levels: usize,
-        (active_w, active_h, data): (&[u32; 6], &[u32; 6], &mut ShaderConstants),
+        (active_w, active_h, data): (&PyramidAxis, &PyramidAxis, &mut ShaderConstants),
     ) {
         data.pass[0] = 1.0 / u32_f32(active_w[i]);
         data.pass[1] = 1.0 / u32_f32(active_h[i]);
@@ -2683,7 +2929,7 @@ impl GpuGlass {
             &self.shared_device.up
         };
         self.draw_pass(
-            (&input, &detail),
+            (&input, &detail, None),
             (dst, (0.0, 0.0, active_w[i - 1], active_h[i - 1])),
             (sh, data),
         );
@@ -2695,27 +2941,38 @@ impl GpuGlass {
         (fw, fh): (u32, u32),
         data: &mut ShaderConstants,
     ) -> windows::core::Result<()> {
-        self.clear_active_output(f);
+        let refract = (f.refract & 1) != 0;
+        let mut output = (f.width, f.height);
+        if self.presentation_device.is_some() {
+            self.clear_active_output(f);
+        } else if refract && let Some((w, h)) = self.lens_readback_size {
+            output = (w.min(f.width), h.min(f.height));
+        }
         let slot = &mut self.output[self.track.next_output];
         slot.initialized = true;
-        slot.active_w = f.width;
-        slot.active_h = f.height;
-        self.track.pending_w = f.width;
-        self.track.pending_h = f.height;
-        if (f.refract & 1) != 0 {
+        (slot.active_w, slot.active_h) = output;
+        let rtv_cloned = slot.rtv.clone();
+        (self.track.pending_w, self.track.pending_h) = output;
+        let sh = if refract {
             prepare_lens_constants(&mut data.lens);
-        }
-        let sh = if (f.refract & 1) != 0 {
             &self.shared_device.refraction
         } else {
             &self.shared_device.copy
         };
-        let rtv_cloned = self.output[self.track.next_output].rtv.clone();
         let res_in = self.track.resolved.input(fw, fh);
-        let empty = TextureInput::empty();
+        let detail = self.track.pyramid[0].input(fw, fh);
+        let frost = (refract && data.lens[18][1] > 0.0).then(|| {
+            let (w, h) = (fw.div_ceil(2), fh.div_ceil(2));
+            data.lens[18][2] = u32_f32(w);
+            data.lens[18][3] = u32_f32(h);
+            self.track.pyramid[1].input(w, h)
+        });
         self.draw_pass(
-            (&res_in, &empty),
-            (rtv_cloned.as_ref(), (0.0, 0.0, fw, fh)),
+            (&res_in, &detail, frost),
+            (
+                rtv_cloned.as_ref(),
+                (0.0, 0.0, output.0.cast_unsigned(), output.1.cast_unsigned()),
+            ),
             (sh, data),
         );
         self.signal_frame_completion()
@@ -2780,15 +3037,23 @@ impl GpuGlass {
         {
             return WindowCaptureOutcome::Pending;
         }
-        let mut wb = if let Some(wb) = self.window_backdrop.take() {
-            wb
-        } else {
+        let Some(mut wb) = self.window_backdrop.take().or_else(|| {
             let wake = self.window_frame_wake.0.0 as isize;
-            let Ok(wb) = WindowBackdropGpu::new(Arc::clone(&self.shared_device), wake) else {
-                return WindowCaptureOutcome::Pending;
-            };
-            wb
+            WindowBackdropGpu::new(Arc::clone(&self.shared_device), wake).ok()
+        }) else {
+            return WindowCaptureOutcome::Pending;
         };
+        let outcome = self.compose_window_frame(&mut wb, frame, now);
+        self.window_backdrop = Some(wb);
+        outcome
+    }
+
+    fn compose_window_frame(
+        &mut self,
+        wb: &mut WindowBackdropGpu,
+        frame: &GpuFrame,
+        now: u64,
+    ) -> WindowCaptureOutcome {
         let area = RECT {
             left: frame.x,
             top: frame.y,
@@ -2799,18 +3064,17 @@ impl GpuGlass {
             enumerate_window_snapshot_into(area, &mut wb.enum_state, &mut wb.snap_scratch);
         let snap = core::mem::take(&mut wb.snap_scratch);
         let outcome = if let Some((ready, mut changed)) =
-            update_wb_validation(&mut wb, eligible, (area, &snap), now)
+            update_wb_validation(wb, eligible, (area, &snap), now)
             && (!ready
                 || self
-                    .submit_window_composition(&mut wb, (frame, area), (&snap, &mut changed))
+                    .submit_window_composition(wb, (frame, area), (&snap, &mut changed))
                     .is_some())
         {
-            window_capture_outcome(Some(&wb), changed)
+            window_capture_outcome(Some(wb), changed)
         } else {
             WindowCaptureOutcome::Pending
         };
         wb.snap_scratch = snap;
-        self.window_backdrop = Some(wb);
         outcome
     }
 
@@ -2948,7 +3212,7 @@ impl GpuGlass {
             vh,
         );
         self.draw_pass(
-            (&tex_in, &empty),
+            (&tex_in, &empty, None),
             (dst.rtv, vp),
             (&self.shared_device.opaque_window, &mut data),
         );
@@ -3004,8 +3268,8 @@ fn zero_gpu_frame() -> GpuFrame {
     }
 }
 
-fn compute_pyramid_active_dims(fw: u32, fh: u32, levels: usize) -> ([u32; 6], [u32; 6]) {
-    let (mut active_w, mut active_h) = ([0u32; 6], [0u32; 6]);
+fn compute_pyramid_active_dims(fw: u32, fh: u32, levels: usize) -> (PyramidAxis, PyramidAxis) {
+    let (mut active_w, mut active_h) = (PyramidAxis::default(), PyramidAxis::default());
     for i in 0..=levels {
         active_w[i] = if i == 0 {
             fw
@@ -3244,7 +3508,11 @@ fn create_cross_adapter_output(
         Height: h,
         MipLevels: 1,
         ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        Format: if device9.is_some() {
+            DXGI_FORMAT_B8G8R8A8_UNORM
+        } else {
+            DXGI_FORMAT_R8G8B8A8_UNORM
+        },
         SampleDesc: DXGI_SAMPLE_DESC {
             Count: 1,
             Quality: 0,
@@ -3321,26 +3589,28 @@ fn create_shared_slot(
 fn create_cb_and_query(
     device: &ID3D11Device,
 ) -> windows::core::Result<(ID3D11Buffer, ID3D11Query)> {
+    let cb = create_constants(device)?;
+    let q_desc = D3D11_QUERY_DESC {
+        Query: D3D11_QUERY_EVENT,
+        MiscFlags: 0,
+    };
+    let mut query = None;
+    // SAFETY: creates the completion event query on the rendering device.
+    unsafe { device.CreateQuery(&raw const q_desc, Some(&raw mut query))? };
+    Ok((cb, query.ok_or(E_FAIL)?))
+}
+
+fn create_constants(device: &ID3D11Device) -> windows::core::Result<ID3D11Buffer> {
     let buf_desc = D3D11_BUFFER_DESC {
         ByteWidth: u32::try_from(size_of::<ShaderConstants>()).unwrap_or(592),
         Usage: D3D11_USAGE_DEFAULT,
         BindFlags: D3D11_BIND_CONSTANT_BUFFER.0.cast_unsigned(),
         ..Default::default()
     };
-    let q_desc = D3D11_QUERY_DESC {
-        Query: D3D11_QUERY_EVENT,
-        MiscFlags: 0,
-    };
-    let (mut cb, mut query) = (None, None);
-    // SAFETY: creates constant buffer (592B) and completion event query.
-    unsafe {
-        device.CreateBuffer(&raw const buf_desc, None, Some(&raw mut cb))?;
-        device.CreateQuery(&raw const q_desc, Some(&raw mut query))?;
-    }
-    Ok((
-        cb.ok_or_else(|| windows::core::Error::from(E_FAIL))?,
-        query.ok_or_else(|| windows::core::Error::from(E_FAIL))?,
-    ))
+    let mut cb = None;
+    // SAFETY: the buffer matches the glass shader constant layout.
+    unsafe { device.CreateBuffer(&raw const buf_desc, None, Some(&raw mut cb))? };
+    cb.ok_or_else(|| E_FAIL.into())
 }
 
 fn try_create_fence(
@@ -3629,6 +3899,287 @@ mod tests {
     };
 
     #[test]
+    #[cfg(not(miri))]
+    fn window_frame_signal_survives_the_producer_and_coalesces_wakes() -> std::io::Result<()> {
+        let event = std::sync::Arc::new(super::create_auto_event());
+        let signal = super::WindowFrameWake(event);
+        let waiter = signal.clone();
+        assert!(!waiter.wait(std::time::Duration::ZERO)?);
+        signal.notify()?;
+        signal.notify()?;
+        drop(signal);
+        assert!(waiter.wait(std::time::Duration::ZERO)?);
+        assert!(!waiter.wait(std::time::Duration::ZERO)?);
+        Ok(())
+    }
+
+    fn lens_frame(blur: f32) -> super::GpuFrame {
+        let mut frame = super::zero_gpu_frame();
+        frame.width = 128;
+        frame.height = 96;
+        frame.refract = 1;
+        frame.blur = blur;
+        let parameters = [
+            128., 96., 96., 64., 16., 16., 12., 12., 3., 0.7, 2.3, 5.2, 6.9, 1.,
+        ];
+        for (register, value) in frame.lens.iter_mut().zip(parameters) {
+            register[0] = value;
+        }
+        frame.lens[3][1] = 12.;
+        frame.lens[20][0] = 1.;
+        frame.lens[30][0] = 1.3;
+        frame
+    }
+
+    fn render_stripes(glass: &mut super::GpuGlass, blur: f32) -> Vec<u8> {
+        let source = [0, 0, 0, 255, 255, 255, 255, 255].repeat(64 * 96);
+        render_lens(glass, &lens_frame(blur), &source)
+    }
+
+    fn render_lens(glass: &mut super::GpuGlass, frame: &super::GpuFrame, source: &[u8]) -> Vec<u8> {
+        assert_eq!(glass.render_pixels(frame, source, 128 * 4), S_OK.0);
+        let mut output = vec![0; 96 * 64 * 4];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            assert!(glass.wait_ready(10) >= 0);
+            let result = glass.completion_ready();
+            if result == S_OK.0 {
+                break;
+            }
+            assert_eq!(result, super::S_FALSE.0);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(glass.read_bgra(96, 64, &mut output), S_OK.0);
+        output
+    }
+
+
+    #[test]
+    fn forced_upload_can_be_reused_and_then_replaced() -> windows::core::Result<()> {
+        // SAFETY: DXGI returns an owned factory and WARP adapter.
+        let adapter =
+            unsafe { super::CreateDXGIFactory1::<super::IDXGIFactory4>()?.EnumWarpAdapter()? };
+        let mut glass = super::GpuGlass::on_adapter(adapter, None, (128, 96), true)?;
+        let mut frame = lens_frame(0.);
+        let red = [0, 0, 255, 255].repeat(128 * 96);
+        let blue = [255, 0, 0, 255].repeat(128 * 96);
+        let original = render_lens(&mut glass, &frame, &red);
+        assert_eq!(&original[(96 * 32 + 48) * 4..][..4], &[0, 0, 255, 255]);
+        glass.set_lens_readback_size((96, 64));
+        frame.refract |= 2;
+        assert_eq!(glass.render_pixels(&frame, &red, 128 * 4), S_OK.0);
+        assert_eq!((glass.track.pending_w, glass.track.pending_h), (96, 64));
+        let mut rgba = vec![0; original.len()];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while glass.completion_ready() == super::S_FALSE.0 {
+            assert!(std::time::Instant::now() < deadline);
+            assert!(glass.wait_ready(10) >= 0);
+        }
+        assert_eq!(glass.read_rgba(96, 64, &mut rgba), S_OK.0);
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
+        assert_eq!(rgba, original);
+        let changed = render_lens(&mut glass, &frame, &blue);
+        assert_ne!(original, changed);
+        assert!(!glass.upload.has(super::UploadTracking::HAS_HASH));
+        let uploads = glass.track.capture_frames;
+        frame.refract |= 4;
+        assert_eq!(changed, render_lens(&mut glass, &frame, &blue));
+        assert_eq!(glass.track.capture_frames, uploads);
+        frame.lens[6][0] = 28.;
+        frame.lens[7][0] = 28.;
+        let rounded = render_lens(&mut glass, &frame, &blue);
+        assert_eq!(&rounded[..4], &[0; 4]);
+        assert_eq!(&rounded[96 * 32 * 4..][..4], &changed[96 * 32 * 4..][..4]);
+        frame = lens_frame(0.);
+        assert_eq!(original, render_lens(&mut glass, &frame, &red));
+        Ok(())
+    }
+
+    #[test]
+    fn warp_glass_bends_all_four_edges_and_tracks_the_light() -> windows::core::Result<()> {
+        // SAFETY: DXGI returns an owned factory and WARP adapter for the requested interfaces.
+        let adapter =
+            unsafe { super::CreateDXGIFactory1::<super::IDXGIFactory4>()?.EnumWarpAdapter()? };
+        let mut glass = super::GpuGlass::on_adapter(adapter, None, (128, 96), true)?;
+        let mut frame = lens_frame(0.);
+        frame.lens[7][0] = 0.;
+        frame.lens[30][0] = 1.98;
+        let grid: Vec<u8> = (0..96u8)
+            .flat_map(|y| (0..128u8).flat_map(move |x| [x * 2, y * 2, 0, 255]))
+            .collect();
+        let output = render_lens(&mut glass, &frame, &grid);
+        let offset = |x: usize, y: usize| (y * 96 + x) * 4;
+        let top = i32::from(output[offset(48, 1) + 1]) - 34;
+        let bottom = 156 - i32::from(output[offset(48, 62) + 1]);
+        let left = i32::from(output[offset(1, 32)]) - 34;
+        let right = 220 - i32::from(output[offset(94, 32)]);
+        for shift in [top, bottom, left, right] {
+            assert!((2..12).contains(&shift));
+            assert!((shift - top).abs() <= 1);
+        }
+        assert!(output[offset(1, 16) + 1] > 64);
+        assert!(output[offset(1, 47) + 1] < 126);
+        assert_eq!(output[offset(48, 16) + 1], 64);
+        let mut flat_profile = frame;
+        flat_profile.lens[10][0] = 0.;
+        let physical = render_lens(&mut glass, &flat_profile, &grid);
+        assert!(output[offset(48, 1) + 1] >= physical[offset(48, 1) + 1] + 3);
+        assert_eq!(output[offset(48, 32)], physical[offset(48, 32)]);
+        frame.lens[16][0] = 1.;
+        let mut outside = [0, 0, 0, 255].repeat(128 * 96);
+        for y in 0..31 {
+            for x in 0..16 {
+                outside[(y * 128 + x) * 4 + 2] = 255;
+            }
+        }
+        let reflection = render_lens(&mut glass, &frame, &outside);
+        assert!(reflection[offset(1, 16) + 2] > 0);
+        assert_eq!(reflection[offset(1, 16)], 0);
+        assert_eq!(reflection[offset(48, 16) + 2], 0);
+        frame.lens[16][0] = 0.;
+        frame.lens[15][3] = 0.30;
+        frame.lens[17][1] = 0.06;
+        frame.lens[17][2] = 1. / 0.06;
+        let gray = [128, 128, 128, 255].repeat(128 * 96);
+        let attached = render_lens(&mut glass, &frame, &gray);
+        for x in [0, 1, 48, 94, 95] {
+            assert!(attached[offset(x, 0)].abs_diff(128) <= 1);
+        }
+        frame.lens[7][0] = 12.;
+        let angled = render_lens(&mut glass, &frame, &gray);
+        assert!(angled[offset(48, 0)] > angled[offset(48, 32)]);
+        assert!(angled[offset(48, 63)] < angled[offset(48, 32)]);
+        frame.lens[7][0] = 0.;
+        frame.lens[15][3] = 0.;
+        frame.lens[15][0] = 0.35;
+        frame.lens[16][0] = 0.25;
+        frame.lens[28][0] = 0.;
+        frame.lens[29][0] = 0.5;
+        let dark = [16, 16, 16, 255].repeat(128 * 96);
+        let first = render_lens(&mut glass, &frame, &dark);
+        frame.lens[28][0] = 1.;
+        let second = render_lens(&mut glass, &frame, &dark);
+        assert!(first[offset(0, 32)] > second[offset(0, 32)]);
+        assert!(second[offset(95, 32)] > first[offset(95, 32)]);
+        assert_eq!(first[offset(48, 32)], second[offset(48, 32)]);
+        for x in [0, 48, 95] {
+            assert!(first[offset(x, 0)].abs_diff(first[offset(48, 32)]) <= 1);
+        }
+        for (x, y) in [(0, 32), (95, 32), (48, 63)] {
+            assert!(first[offset(x, y)] > first[offset(48, 32)]);
+        }
+        frame.lens[22][0] = 0.25;
+        frame.lens[23][0] = 0.5;
+        frame.lens[24][0] = 1.;
+        frame.lens[25][0] = 0.7;
+        frame.lens[27][0] = 1.;
+        let pressed = render_lens(&mut glass, &frame, &dark);
+        assert!(pressed[offset(24, 32)] > pressed[offset(72, 32)]);
+        frame.lens[25][0] = 0.;
+        let released = render_lens(&mut glass, &frame, &dark);
+        assert_eq!(released[offset(24, 32)], first[offset(24, 32)]);
+        Ok(())
+    }
+
+    #[test]
+    fn warp_glass_pairs_the_glints_across_the_lens_as_light_moves() -> windows::core::Result<()> {
+        // SAFETY: DXGI returns an owned factory and WARP adapter for the requested interfaces.
+        let adapter =
+            unsafe { super::CreateDXGIFactory1::<super::IDXGIFactory4>()?.EnumWarpAdapter()? };
+        let mut glass = super::GpuGlass::on_adapter(adapter, None, (128, 96), true)?;
+        let mut frame = lens_frame(0.);
+        frame.lens[3][1] = 20.;
+        frame.lens[15][0] = 0.35;
+        frame.lens[16][0] = 0.25;
+        let gray = [48, 48, 48, 255].repeat(128 * 96);
+        for (light, vertical) in [((0.5, -0.08), true), ((0., 0.5), false)] {
+            frame.lens[28][0] = light.0;
+            frame.lens[29][0] = light.1;
+            let pixels = render_lens(&mut glass, &frame, &gray);
+            let pixel = |x: usize, y: usize| pixels[(y * 96 + x) * 4];
+            let ends = [pixel(48, 0), pixel(48, 63)];
+            let sides = [pixel(0, 32), pixel(95, 32)];
+            let ([key, opposite], [a, b]) = if vertical {
+                (ends, sides)
+            } else {
+                (sides, ends)
+            };
+            assert!(key > opposite);
+            assert!(opposite > a.max(b).saturating_add(40));
+            assert_eq!(pixel(48, 32), 48);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn warp_glass_keeps_flat_backdrops_even_inside_the_outer_rim() -> windows::core::Result<()> {
+        // SAFETY: DXGI returns an owned factory and WARP adapter for the requested interfaces.
+        let adapter =
+            unsafe { super::CreateDXGIFactory1::<super::IDXGIFactory4>()?.EnumWarpAdapter()? };
+        let mut glass = super::GpuGlass::on_adapter(adapter, None, (128, 96), true)?;
+        let gray = [192, 192, 192, 255].repeat(128 * 96);
+        let mut frame = lens_frame(0.);
+        frame.lens[3][1] = 20.;
+        frame.lens[16][0] = 1.;
+        frame.lens[17][1] = 0.441;
+        frame.lens[17][2] = 1. / (0.441 + 0.474);
+        for (bevel, glow) in [(0., 0.), (0., 0.692), (1., 0.692)] {
+            frame.lens[31][0] = bevel;
+            frame.lens[15][3] = glow;
+            let output = render_lens(&mut glass, &frame, &gray);
+            let pixel = |x: usize, y: usize| output[(y * 96 + x) * 4];
+            let center = pixel(48, 32);
+            for d in 4..20 {
+                for (x, y) in [(d, 32), (95 - d, 32), (48, d), (48, 63 - d)] {
+                    assert!(pixel(x, y).abs_diff(center) <= 1, "inset at ({x}, {y})");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn warp_glass_filters_transmission_evenly_across_the_lens() -> windows::core::Result<()> {
+        // SAFETY: DXGI returns an owned factory and WARP adapter for the requested interfaces.
+        let adapter =
+            unsafe { super::CreateDXGIFactory1::<super::IDXGIFactory4>()?.EnumWarpAdapter()? };
+        let mut glass = super::GpuGlass::on_adapter(adapter, None, (128, 96), true)?;
+        let contrast = |frame: &[u8], y: usize| {
+            let i = (y * 96 + 48) * 4;
+            frame[i].abs_diff(frame[i + 4])
+        };
+        let sharp = render_stripes(&mut glass, 0.);
+        assert!(contrast(&sharp, 32) > 240);
+        let light = render_stripes(&mut glass, 0.79);
+        assert!((80..240).contains(&contrast(&light, 32)));
+        let frosted = render_stripes(&mut glass, 6.);
+        assert_eq!(frosted[3], 0);
+        assert_eq!(frosted[(32 * 96 + 48) * 4 + 3], 255);
+        for row in [0, 1, 6, 12, 32, 51, 57, 62, 63] {
+            assert!(contrast(&frosted, row) < 12, "row {row}");
+        }
+        assert_eq!(render_stripes(&mut glass, 0.), sharp);
+        Ok(())
+    }
+
+    #[test]
+    fn blur_tracks_requested_pixel_variance_across_pyramid_levels() {
+        for sigma in [0., 0.28, 0.63, 0.79, 1., 1.45, 3.2, 6., 28., 35., 60.] {
+            let (blend, levels) = super::dual_kawase_levels(sigma);
+            assert!((0.0..=1.0).contains(&blend));
+            let mut variance = 0.;
+            for level in (0..levels).rev() {
+                let weight = if level + 1 == levels { blend } else { 1. };
+                variance = weight * (0.75 + 4. * (1. / 3. + variance));
+            }
+            assert!((variance - sigma * sigma).abs() < 0.001, "{sigma}");
+        }
+    }
+
+    #[test]
     fn dxgi_release_failure_invalidates_even_a_processed_frame() {
         let mut result = S_OK.0;
         let mut resets = 0;
@@ -3701,6 +4252,7 @@ mod tests {
             E_FAIL
         );
     }
+
 
     #[test]
     fn bgra_layout_accepts_padded_rows_and_rejects_short_buffers() {

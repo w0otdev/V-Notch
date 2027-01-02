@@ -25,7 +25,7 @@ fn desktop_event(host: &mut Preview, msg: &MSG) -> Result<Option<bool>> {
         ));
     }
     if msg.message == GLASS_FRAME {
-        if host.clock.animating() {
+        if host.clock.coalesce_glass(&host.view.settings) {
             host.workers.glass.mark_dirty();
             return Ok(Some(false));
         }
@@ -64,6 +64,45 @@ fn shell_timer(host: &mut Preview, wparam: WPARAM, ms: i64) -> Result<Option<boo
     }
 }
 
+fn shortcut(host: &mut Preview, msg: &MSG, now: f64, ms: i64) -> Result<bool> {
+    use crate::tray_hotkey::Shortcut;
+    if host.invisible_shortcut.matches(msg.wParam, msg.lParam) {
+        if host.panels.system_menu_open() {
+            host.dismiss_system_menu(now);
+        }
+        return host.toggle_invisible(now);
+    }
+    match host.shortcuts.action(msg.wParam, msg.lParam) {
+        Some(Shortcut::Microphone) => {
+            crate::mixer_worker::toggle_microphone();
+            Ok(false)
+        }
+        Some(Shortcut::Clipboard) => host.clipboard_shortcut(now, ms),
+        Some(kind @ (Shortcut::Collapse | Shortcut::Expand)) => {
+            let expand = kind == Shortcut::Expand;
+            if host.panels.notch.in_spotlight() || host.placement.dragging() {
+                return Ok(false);
+            }
+            let changed = host.view.set_expanded(expand, now);
+            if !(changed || expand && host.visibility.hidden()) {
+                return Ok(false);
+            }
+            host.dismiss_system_menu(now);
+            host.status_menus().dismiss_status_menus(now);
+            host.hover.cancel();
+            host.thumb_hover.cancel_enter();
+            if expand {
+                host.hide_notch(false);
+                let _ = host.wake_from_idle(ms);
+                host.z_order().promote_for_interaction(ms);
+            }
+            host.check_visibility(ms)?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
 fn system_or_banner(host: &mut Preview, msg: &MSG, now: f64, ms: i64) -> Result<Option<bool>> {
     if msg.message == WM_TIMER && host.tray_session().handle_drop_timer(msg.wParam, now) {
         return Ok(Some(true));
@@ -74,15 +113,7 @@ fn system_or_banner(host: &mut Preview, msg: &MSG, now: f64, ms: i64) -> Result<
         return Ok(Some(redraw));
     }
     if msg.message == windows_sys::Win32::UI::WindowsAndMessaging::WM_HOTKEY {
-        let changed = if host.invisible_shortcut.matches(msg.wParam, msg.lParam) {
-            if host.panels.system_menu_open() {
-                host.dismiss_system_menu(now);
-            }
-            host.toggle_invisible(now)?
-        } else {
-            host.clipboard_shortcut(msg, now, ms)?
-        };
-        return Ok(Some(changed));
+        return shortcut(host, msg, now, ms).map(Some);
     }
     if let Some(redraw) = host.banner_session().banner_input(msg, now, ms)? {
         return Ok(Some(redraw));

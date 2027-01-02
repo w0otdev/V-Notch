@@ -450,7 +450,14 @@ mod tests {
         assert!(model.chat_motion.history_hover.moving(380.));
         model.hover = Some(5);
         model.sync_chat_motion(500.);
-        assert!(model.chat_motion.stop.scale.value(580.) > 1.);
+        assert!(
+            model
+                .chat_motion
+                .stop
+                .spring
+                .scale_with_lift(580., 0.97, 0.03)
+                > 1.
+        );
         model.hover = None;
         model.sync_chat_motion(700.);
         assert!(!model.chat_motion.moving(920.));
@@ -700,6 +707,17 @@ fn is_generic_button(style: Style) -> bool {
 }
 
 impl ChatMotion {
+    pub fn drag(&mut self, point: (f64, f64)) {
+        self.buttons.drag(point);
+        for nav in &mut self.nav {
+            nav.spring.drag(point);
+        }
+        for chip in &mut self.prompts {
+            chip.spring.drag(point);
+        }
+        self.stop.spring.drag(point);
+    }
+
     pub fn moving(&self, now: f64) -> bool {
         self.buttons.moving(now)
             || self.nav.iter().any(|n| n.moving(now))
@@ -1561,28 +1579,36 @@ pub fn extract_selection(model: &Model) -> Option<String> {
 
 fn draw_background(
     surface: &mut Canvas<'_>,
-    rect: [f64; 4],
+    (rect, button): ([f64; 4], crate::motion::ButtonTransform),
     style: Style,
     (focused, glass): (bool, bool),
 ) {
     use Style::{History, Paging, Prompt};
     let [x, y, width, height] = rect;
     if glass && focused {
-        surface.glass_control(rect, 9., (FOCUS, SECONDARY));
+        surface.glass_control(rect, button.radius(9.), (FOCUS, SECONDARY));
     } else if glass && style == Prompt {
-        surface.glass_control(rect, 8., (SURFACE, [0x45, 0x49, 0x52]));
+        surface.glass_control(rect, button.radius(8.), (SURFACE, [0x45, 0x49, 0x52]));
     } else if focused {
-        surface.fill(rect, 9., SECONDARY);
-        surface.fill([x + 1., y + 1., width - 2., height - 2.], 8., FOCUS);
+        surface.fill(rect, button.radius(9.), SECONDARY);
+        surface.fill(
+            [x + 1., y + 1., width - 2., height - 2.],
+            button.radius(9.) - 1.,
+            FOCUS,
+        );
     } else if style == Prompt {
-        surface.fill(rect, 8., [0x45, 0x49, 0x52]);
-        surface.fill([x + 1., y + 1., width - 2., height - 2.], 7., SURFACE);
+        surface.fill(rect, button.radius(8.), [0x45, 0x49, 0x52]);
+        surface.fill(
+            [x + 1., y + 1., width - 2., height - 2.],
+            button.radius(8.) - 1.,
+            SURFACE,
+        );
     } else if matches!(style, History(_, _) | Paging(_)) {
         let old = surface.target.opacity;
         if style == Paging(false) {
             surface.target.opacity *= 0.45;
         }
-        surface.control_fill(rect, 10., (SURFACE, glass));
+        surface.control_fill(rect, button.radius(10.), (SURFACE, glass));
         surface.target.opacity = old;
     }
 }
@@ -2104,9 +2130,16 @@ impl ProviderMenu {
         let opacity = surface.target.opacity;
         surface.target.opacity *= self.motion.opacity;
         let mut result = Ok(());
-        surface.group(self.bounds(), |layer| {
-            result = self.draw_items(layer, frame, accent);
-        });
+        if self.liquid {
+            let saved = surface.target.clip;
+            surface.target.clip = crate::tray_view::clip_subrect(&surface.target, self.bounds());
+            result = self.draw_items(surface, frame, accent);
+            surface.target.clip = saved;
+        } else {
+            surface.group(self.bounds(), |layer| {
+                result = self.draw_items(layer, frame, accent);
+            });
+        }
         surface.target.opacity = opacity;
         result
     }
@@ -2117,19 +2150,31 @@ impl ProviderMenu {
         frame: &ChatFrame<'_>,
         accent: Color,
     ) -> Result<()> {
-        surface.fill(self.bounds(), 10., [0x45, 0x49, 0x52]);
-        surface.fill(self.project([68., 124., 278., 184.]), 9., SURFACE);
-        draw_rim(surface, self.bounds(), 10., ([255; 3], 0.35));
+        let radius =
+            crate::motion::ButtonTransform::scaled(self.motion.scale_x.min(self.motion.scale_y))
+                .radius(10.);
+        if self.liquid {
+            crate::glass::inline_menu(&mut surface.target, self.bounds(), 10.)?;
+        } else {
+            surface.fill(self.bounds(), radius, [0x45, 0x49, 0x52]);
+            surface.fill(
+                self.project([68., 124., 278., 184.]),
+                (radius - 1.).max(0.),
+                SURFACE,
+            );
+            draw_rim(surface, self.bounds(), radius, ([255; 3], 0.35));
+        }
         let missing = frame.loc.get("spotlight.ai.providerNotConfigured");
         let highlight = tint(SURFACE, accent, 30. / 255.);
         self.draw_highlight(surface, frame.now, highlight);
-        let (sx, sy) = (self.motion.scale_x, self.motion.scale_y);
         for (index, (provider, model)) in self.choices.iter().enumerate() {
-            let row = self.row(index);
-            let [x, y, _, _] = row;
+            let transform = self.buttons.transform(provider, 0.98);
+            let row = transform.rect(self.row(index));
+            let [x, y, width, height] = row;
+            let (sx, sy) = (width / 270., height / 44.);
             let selected = frame.model.brand == Some(*provider);
             if selected && self.focus != Some(*provider) {
-                surface.fill(row, 6., highlight);
+                surface.control_fill(row, transform.radius(6.), (highlight, self.liquid));
             }
             let opacity = surface.target.opacity;
             if model.is_none() {
@@ -2158,18 +2203,22 @@ impl ProviderMenu {
         if alpha <= 0.001 {
             return;
         }
-        let rect = self.project([
-            72.,
-            self.highlight.y.value(now),
-            270.,
-            self.highlight.height.value(now),
-        ]);
+        let (top, height, radius) = self.highlight.span(now, 6.);
+        let rect = self.project([72., top, 270., height]);
+        let button = self
+            .focus
+            .map(|provider| self.buttons.transform(&provider, 0.98))
+            .unwrap_or_default();
+        let rect = button.rect(rect);
+        let radius = button.radius(radius);
         let fill = tint(highlight, PRESSED, 0.45 * self.highlight.pressed.value(now));
         let old = surface.target.opacity;
         surface.target.opacity = old * alpha;
-        surface.fill(rect, 6., fill);
+        surface.control_fill(rect, radius, (fill, self.liquid));
         surface.target.opacity = old;
-        draw_rim(surface, rect, 6., ([255; 3], 0.3 * alpha));
+        if !self.liquid {
+            draw_rim(surface, rect, radius, ([255; 3], 0.3 * alpha));
+        }
     }
 
     fn check(surface: &mut Canvas<'_>, (x, y): (f64, f64), scale: f64) {
@@ -2230,7 +2279,7 @@ fn stop_sample(model: &Model, index: usize, now: f64) -> (f64, f64, f64) {
     let (h, p, s) = (
         anim.hover.value(now),
         anim.press.value(now),
-        anim.scale.value(now),
+        anim.spring.scale_with_lift(now, 0.97, 0.03),
     );
     if !anim.moving(now) && h <= 0. && p <= 0. && model.hover == Some(index) {
         let down = model.chat_press.as_ref().is_some_and(|(i, _)| *i == index);
@@ -2257,10 +2306,7 @@ fn stop_body(
     focused: bool,
 ) {
     scale *= body_scale;
-    let rect = |half: f64| {
-        let h = half * scale;
-        [cx - h, cy - h, h * 2., h * 2.]
-    };
+    let rect = |half: f64| scale_rect([cx - half, cy - half, half * 2., half * 2.], scale);
     let opacity = surface.target.opacity;
     let color = if focused { [255, 104, 112] } else { STOP_RED };
     surface.fill(rect(18.), 18. * scale, color);
@@ -2277,7 +2323,11 @@ fn stop_body(
         surface.fill(rect(18.), 18. * scale, [0; 3]);
     }
     surface.target.opacity = opacity;
-    surface.fill(rect(6.), 2.5 * scale, [255; 3]);
+    surface.fill(
+        rect(6.),
+        crate::motion::ButtonTransform::scaled(scale).radius(2.5),
+        [255; 3],
+    );
 }
 
 fn stop_button(surface: &mut Canvas<'_>, model: &Model, index: usize, now: f64) {
@@ -2293,6 +2343,8 @@ fn stop_button(surface: &mut Canvas<'_>, model: &Model, index: usize, now: f64) 
         surface.target.opacity *= reveal;
         glow = 0.25 - 0.07 * (elapsed * std::f64::consts::PI / 1600.).cos();
     }
+    let (dx, dy) = model.chat_motion.stop.spring.offset(now);
+    let (cx, cy) = (cx + dx, cy + dy);
     let state = stop_sample(model, index, now);
     stop_glow(surface, (cx, cy), scale * state.2, glow);
     stop_body(surface, (cx, cy, scale), state, index == model.index);
@@ -2458,39 +2510,45 @@ impl ChatFrame<'_> {
         &self,
         surface: &mut Canvas<'_>,
         (index, slot, accent): (usize, usize, Color),
-    ) -> f64 {
+    ) {
         let model = self.model;
         let nav = &model.chat_motion.nav[slot];
         let (h, p) = (
             nav.hover.value_quad(self.now),
             nav.press.value_quad(self.now),
         );
-        let rect = [if slot == 0 { 613. } else { 656. }, 87., 36., 32.];
+        let button = nav.spring.transform(self.now, 0.95);
+        let radius = button.radius(8.);
+        let rect = button.rect([if slot == 0 { 613. } else { 656. }, 87., 36., 32.]);
         let selected = self.nav_selected(slot);
         let glass = model.liquid_glass();
         let old = surface.target.opacity;
         if selected {
-            surface.control_fill(rect, 8., (tint(SURFACE, accent, 30. / 255.), glass));
+            surface.control_fill(rect, radius, (tint(SURFACE, accent, 30. / 255.), glass));
         }
         if h > 0.001 || p > 0.001 {
             surface.target.opacity = old * h.max(p);
-            surface.control_fill(rect, 8., (tint(FOCUS, PRESSED, p), glass));
+            surface.control_fill(rect, radius, (tint(FOCUS, PRESSED, p), glass));
             surface.target.opacity = old;
-            draw_rim(surface, rect, 8., ([255; 3], 0.45 * h.max(p)));
+            draw_rim(surface, rect, radius, ([255; 3], 0.45 * h.max(p)));
         }
         if index == model.index {
-            draw_rim(surface, rect, 8., (SECONDARY, 1.4));
+            draw_rim(surface, rect, radius, (SECONDARY, 1.4));
         }
         let mark_w = nav.mark_w.value_quad(self.now);
         surface.target.opacity = old * nav.mark_a.value_quad(self.now);
         let mark_color = if selected { accent } else { SECONDARY };
         surface.fill(
-            [rect[0] + (36. - mark_w) * 0.5, 114., mark_w, 2.],
+            [
+                rect[0] + (rect[2] - mark_w) * 0.5,
+                rect[1] + rect[3] - 5.,
+                mark_w,
+                2.,
+            ],
             1.,
             mark_color,
         );
         surface.target.opacity = old;
-        p
     }
 
     fn draw_nav_row(
@@ -2504,7 +2562,7 @@ impl ChatFrame<'_> {
         if !model.chat_motion.nav_initialized {
             draw_background(
                 surface,
-                entry.rect,
+                (entry.rect, Default::default()),
                 entry.style,
                 (index == model.index, self.model.liquid_glass()),
             );
@@ -2521,12 +2579,9 @@ impl ChatFrame<'_> {
             }
             return self.content(surface, icons, (entry, entry.rect));
         }
-        let press = self.draw_nav_chrome(surface, (index, slot, accent));
-        self.content(
-            surface,
-            icons,
-            (entry, scale_rect(entry.rect, 1. - 0.05 * press)),
-        )
+        self.draw_nav_chrome(surface, (index, slot, accent));
+        let transform = model.chat_motion.nav[slot].spring.transform(self.now, 0.95);
+        self.content(surface, icons, (entry, transform.rect(entry.rect)))
     }
 
     fn draw_prompt_row(
@@ -2543,7 +2598,12 @@ impl ChatFrame<'_> {
             rect[2],
             rect[3],
         ];
-        let draw_rect = scale_rect(lifted, chip.scale.value(self.now));
+        let button = crate::motion::ButtonTransform {
+            scale: chip.spring.scale_with_lift(self.now, 0.985, 0.015),
+            offset: chip.spring.offset(self.now),
+        };
+        let draw_rect = button.rect(lifted);
+        let radius = button.radius(8.);
         let [x, y, w, bh] = draw_rect;
         let focused = index == self.model.index;
         let border = if focused {
@@ -2557,14 +2617,14 @@ impl ChatFrame<'_> {
             tint(tint(SURFACE, FOCUS, hover), PRESSED, press)
         };
         if self.model.liquid_glass() {
-            surface.glass_control(draw_rect, 8., (fill, border));
+            surface.glass_control(draw_rect, radius, (fill, border));
         } else {
-            surface.fill(draw_rect, 8., border);
-            surface.fill([x + 1., y + 1., w - 2., bh - 2.], 7., fill);
+            surface.fill(draw_rect, radius, border);
+            surface.fill([x + 1., y + 1., w - 2., bh - 2.], radius - 1., fill);
         }
         if hover > 0.001 || press > 0.001 || focused {
             let glow = hover.max(press).max(if focused { 0.7 } else { 0. });
-            draw_rim(surface, draw_rect, 8., ([255; 3], 0.55 * glow));
+            draw_rim(surface, draw_rect, radius, ([255; 3], 0.55 * glow));
         }
         self.content(surface, icons, (&self.model.panel[index], draw_rect))
     }
@@ -2586,7 +2646,7 @@ impl ChatFrame<'_> {
         if self.model.chat_motion.history_hover.alpha.value(self.now) <= 0.001 {
             draw_background(
                 surface,
-                rect,
+                (rect, Default::default()),
                 entry.style,
                 (true, self.model.liquid_glass()),
             );
@@ -2686,19 +2746,20 @@ impl ChatFrame<'_> {
         } else {
             (0., 0.)
         };
-        let draw_rect = scale_rect(rect, 1. - 0.045 * p);
+        let button = self.model.chat_motion.buttons.transform(index, self.now);
+        let draw_rect = button.rect(rect);
         draw_background(
             surface,
-            draw_rect,
+            (draw_rect, button),
             entry.style,
             (focused, self.model.liquid_glass()),
         );
         if h > 0.001 || p > 0.001 {
-            let radius = if matches!(entry.style, Style::Paging(_)) {
+            let radius = button.radius(if matches!(entry.style, Style::Paging(_)) {
                 10.
             } else {
                 8.
-            };
+            });
             let old = surface.target.opacity;
             surface.target.opacity = old * h.max(p);
             surface.control_fill(
@@ -2865,20 +2926,22 @@ impl ChatFrame<'_> {
         if alpha <= 0.001 {
             return;
         }
-        let y = glide.y.value(self.now) - layout_count(self.model.scroll);
-        let rect = [25., y, 612., glide.height.value(self.now)];
+        let (top, height, radius) = glide.span(self.now, 10.);
+        let rect = [25., top - layout_count(self.model.scroll), 612., height];
         let old = surface.target.opacity;
         surface.target.opacity = old * alpha;
         surface.control_fill(
             rect,
-            10.,
+            radius,
             (
                 tint(FOCUS, PRESSED, glide.pressed.value(self.now)),
                 self.model.liquid_glass(),
             ),
         );
         surface.target.opacity = old;
-        draw_rim(surface, rect, 10., ([255; 3], 0.45 * alpha));
+        if !self.model.liquid_glass() {
+            draw_rim(surface, rect, radius, ([255; 3], 0.45 * alpha));
+        }
     }
 
     fn draw_history_backdrop(
@@ -3020,7 +3083,11 @@ impl ChatFrame<'_> {
         {
             draw_stop_exit(surface, rect, self.now - start);
         }
-        if let Some(menu) = &model.provider_menu {
+        if let Some(menu) = model
+            .provider_menu
+            .as_ref()
+            .or_else(|| model.closing_provider.as_ref().map(|v| &v.0))
+        {
             menu.draw(surface, self, accent)?;
         }
         Ok(())

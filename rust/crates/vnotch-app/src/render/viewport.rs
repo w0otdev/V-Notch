@@ -61,24 +61,6 @@ impl Frame {
         items
     }
 
-    pub(super) fn transform_media(
-        &mut self,
-        mut top: f64,
-        mut scale: f64,
-        island: bool,
-    ) -> (f64, f64) {
-        self.content_y += self.media_y;
-        if self.media_scale_delta != 0.0 {
-            let zoom = 1.0 + self.media_scale_delta;
-            let center = f64::from(WIDTH) * 0.5;
-            self.media_x = (center + self.media_x) / zoom - center;
-            let pivot = top + if island { 74.0 } else { 70.5 };
-            top += pivot * (1.0 / zoom - 1.0);
-            scale *= zoom;
-        }
-        (top, scale)
-    }
-
     pub(super) fn is_settled_compact(&self) -> bool {
         self.page == NotchView::Compact
             && !self.morphing
@@ -146,11 +128,26 @@ impl CoverBounds {
         geom: crate::compact_music::CompactGeometry,
     ) -> Self {
         let left = (f64::from(WIDTH) - frame.width) * 0.5;
+        let (hover_x, hover_y) = frame.compact_hover.cover_axes();
         Self {
             center: (left + geom.cover_center.0, top + geom.cover_center.1),
             half: 11.0,
             radius: frame.compact_hover.cover_radius,
-            axes: geom.axes,
+            axes: (geom.axes.0 * hover_x, geom.axes.1 * hover_y),
+        }
+    }
+
+    pub(super) fn morphed(self, scale: f64) -> Self {
+        let (sx, sy) = crate::motion::liquid_axes(scale);
+        let unit = scale.max(f64::EPSILON);
+        let half = self.half * scale;
+        Self {
+            half,
+            radius: crate::motion::ButtonTransform::scaled(scale)
+                .radius(self.radius)
+                .min(half),
+            axes: (self.axes.0 * sx / unit, self.axes.1 * sy / unit),
+            ..self
         }
     }
 
@@ -307,10 +304,10 @@ impl Viewport {
         radii: [i32; 3],
     ) -> Clip {
         let pad = f64::from(radii[0] + radii[1] + radii[2]) / self.scale + 2.0;
-        let scale = frame.music.map_or(1.0, |p| p.cover_scale) * frame.compact_hover.cover_scale;
+        let bounds = bounds.morphed(frame.music.map_or(1.0, |p| p.cover_scale));
         let (hw, hh) = (
-            bounds.half * scale * bounds.axes.0 + pad,
-            bounds.half * scale * bounds.axes.1 + pad,
+            bounds.half * bounds.axes.0 + pad,
+            bounds.half * bounds.axes.1 + pad,
         );
         let area = self.clip(
             bounds.center.0 - hw,

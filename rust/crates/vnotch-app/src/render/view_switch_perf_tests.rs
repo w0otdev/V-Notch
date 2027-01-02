@@ -36,6 +36,47 @@ fn make_glass_request(
 }
 
 #[test]
+fn explicit_liquid_glass_draws_media_when_windows_transparency_is_off() -> crate::Result<()> {
+    let mut view = make_test_view(false)?;
+    let mut ui = Renderer::new(96, false)?;
+    ui.style.glass_access = crate::glass::GlassAccess::Opaque;
+    ui.configure(&view.settings);
+    assert!(!ui.live_glass());
+
+    view.settings.notch_style = "liquidglass".into();
+    view.settings.liquid_glass.use_gpu_refraction = true;
+    ui.configure(&view.settings);
+    assert!(ui.live_glass());
+    view.navigate(NotchView::Media, 0.);
+    let frame = view.frame(1000.);
+    assert_eq!(frame.page, NotchView::Media);
+    let req = make_glass_request(&frame, &view.settings.liquid_glass, ui.scale)?;
+    let plate = crate::glass::Plate::synthetic_for_test(&req.plan, &req.config, true)?;
+    let time = SYSTEMTIME {
+        wYear: 2026,
+        wMonth: 12,
+        wDay: 27,
+        ..Default::default()
+    };
+    ui.draw(&frame, &time, &view)?;
+    let fallback = ui.surface.clone();
+    ui.set_glass(Some(plate));
+    ui.draw(&frame, &time, &view)?;
+    let center = WIDTH / 2;
+    let row = crate::canvas::pixel_bound(frame.height - 5.);
+    assert_ne!(
+        ui.surface.get_pixel(center, row),
+        fallback.get_pixel(center, row)
+    );
+
+    view.settings.notch_style = "default".into();
+    ui.configure(&view.settings);
+    assert!(!ui.live_glass());
+    assert!(ui.glass.is_none());
+    Ok(())
+}
+
+#[test]
 fn glass_access_rejects_late_capture_and_draws_a_contrast_border() -> crate::Result<()> {
     let mut view = make_test_view(true)?;
     let frame = view.frame(0.0);
@@ -48,11 +89,44 @@ fn glass_access_rejects_late_capture_and_draws_a_contrast_border() -> crate::Res
         fill,
         ink: crate::canvas::WHITE,
     };
+    assert!(!ui.live_glass());
     ui.set_glass(Some(plate));
     assert!(ui.glass.is_none());
     ShellPainter::bind(&mut ui).paint_glass_backdrop(&frame, 0.0, None);
     assert_eq!(ui.surface.get_pixel(WIDTH / 2, 0).0, [255; 4]);
     assert_eq!(&ui.surface.get_pixel(WIDTH / 2, 10).0[..3], &fill);
+    Ok(())
+}
+
+#[test]
+fn spotlight_handoff_keeps_the_glass_pixels_when_fading_content() -> crate::Result<()> {
+    let mut view = make_test_view(true)?;
+    let mut ui = Renderer::new(96, false)?;
+    ui.style.glass_access = crate::glass::GlassAccess::Live;
+    let mut frame = Frame {
+        width: 200.,
+        height: 32.,
+        radius: 14.,
+        ..Default::default()
+    };
+    let req = make_glass_request(&frame, &view.settings.liquid_glass, ui.scale)?;
+    let time = SYSTEMTIME::default();
+    for shadow in [false, true] {
+        view.settings.enable_shadow = shadow;
+        ui.configure(&view.settings);
+        ui.set_glass(Some(crate::glass::Plate::synthetic_for_test(
+            &req.plan,
+            &req.config,
+            true,
+        )?));
+        frame.handoff = None;
+        ui.draw(&frame, &time, &view)?;
+        let center = *ui.surface.get_pixel(WIDTH / 2, 16);
+        assert_ne!(center[0], 0);
+        frame.handoff = Some((0.3, 14.));
+        ui.draw(&frame, &time, &view)?;
+        assert_eq!(*ui.surface.get_pixel(WIDTH / 2, 16), center);
+    }
     Ok(())
 }
 

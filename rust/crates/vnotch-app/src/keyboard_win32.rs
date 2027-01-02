@@ -2,7 +2,10 @@ use crate::text_field::Modifiers;
 use std::ffi::c_void;
 use std::ptr;
 use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
+    VK_SHIFT,
+};
 
 const GCS_COMPSTR: u32 = 0x0008;
 
@@ -19,6 +22,16 @@ pub(super) fn modifiers() -> Modifiers {
             shift: GetKeyState(i32::from(VK_SHIFT)) < 0,
         }
     }
+}
+
+pub(super) fn hotkey_modifiers() -> u32 {
+    let keys = modifiers();
+    // SAFETY: The UI thread reads key state for the current keyboard message.
+    let win = unsafe { GetKeyState(i32::from(VK_LWIN)) < 0 || GetKeyState(i32::from(VK_RWIN)) < 0 };
+    (u32::from(keys.control) * MOD_CONTROL)
+        | (u32::from(keys.shift) * MOD_SHIFT)
+        | (u32::from(alt_down()) * MOD_ALT)
+        | (u32::from(win) * MOD_WIN)
 }
 
 pub(super) fn decode_character(pending: &mut Option<u16>, value: usize) -> Option<char> {

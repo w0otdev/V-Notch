@@ -19,8 +19,7 @@ impl Expansion<'_> {
         let mut frame = self.reveal(elapsed, mode);
         let shell = self.curve.apple_out(progress(elapsed, SHELL_DURATION));
         let (width, height) = bounds();
-        frame.width = mix(from.width, width, shell);
-        frame.height = mix(from.height, height, shell);
+        frame.morph_from(&from, (width, height, 24.0), shell);
         frame.page = target;
         frame.content_alpha = mix(from.content_alpha, 0.0, shell);
         frame.timer_restart = None;
@@ -75,8 +74,7 @@ impl Expansion<'_> {
     pub(super) fn restart(&self, elapsed: f64, mode: (bool, bool)) -> Frame {
         let mut frame = self.reveal(elapsed, mode);
         let shell = exponential(progress(elapsed, 430.0), 6.0);
-        frame.width = mix(self.from.width, 600.0, shell);
-        frame.height = mix(self.from.height, 376.0, shell);
+        frame.morph_from(self.from, (600.0, 376.0, 24.0), shell);
         frame.page = NotchView::Timer;
         let t = progress(elapsed - 70.0, 430.0);
         frame.timer_alpha = exponential(t, 6.0);
@@ -118,15 +116,12 @@ impl Expansion<'_> {
         }
         let shell = self.curve.apple_out(progress(elapsed, SHELL_DURATION));
         let slide = exponential(progress(elapsed, 400.0), 6.0);
-        let rad = exponential(progress(elapsed, SHELL_DURATION), 6.0);
+        let height = if island { 154.0 } else { 147.0 };
         let mut frame = Frame {
             page: NotchView::Media,
             media_x: mix(from.media_x, 0.0, shell),
             collapse_waves: None,
             media_scale_delta: mix(from.media_scale_delta, 0.0, shell),
-            width: mix(from.width, from.expanded_width(), shell),
-            height: mix(from.height, if island { 154.0 } else { 147.0 }, shell),
-            radius: mix(from.radius, 24.0, rad),
             content_alpha: mix(from.content_alpha, 1.0, shell),
             content_y: mix(from.content_y, if island { 8.5 } else { 4.0 }, slide),
             glow: mix(from.glow, 0.15, progress(elapsed, 200.0)),
@@ -134,6 +129,7 @@ impl Expansion<'_> {
             aux_collapse_y: 0.0,
             ..from
         };
+        frame.morph_from(&from, (from.expanded_width(), height, 24.0), shell);
         self.reveal_media_layers(&mut frame, elapsed, flying);
         fade_non_media_pages(&mut frame, &from, shell);
         self.reveal_chrome(&mut frame, elapsed, island);
@@ -223,15 +219,7 @@ pub(super) fn collapse(
     let (aux_fade, aux_delta, aux_y) = aux_collapse(from.page, elapsed, shell);
     let (widget_alpha, collapse_waves) =
         media_collapse_waves(from.page, elapsed, from.widget_alpha);
-    let radius = if from.radius >= 24.0 {
-        compact.radius
-    } else {
-        mix(from.radius, compact.radius, shell)
-    };
     let mut frame = Frame {
-        width: mix(from.width, compact.width, shell),
-        height: mix(from.height, compact.height, shell),
-        radius,
         tray_exit: (from.tray_exit + elapsed).min(220.0),
         aux_collapse_delta: aux_delta,
         aux_collapse_y: aux_y,
@@ -246,6 +234,11 @@ pub(super) fn collapse(
         glow: mix(from.glow, 0.0, progress(elapsed, 150.0)),
         ..from
     };
+    frame.morph_from(
+        &from,
+        (compact.width, compact.height, compact.radius),
+        shell,
+    );
     fade_non_media_pages(&mut frame, &from, aux_fade);
     (frame.nav_alpha, frame.update_alpha, frame.settings_alpha) = (0.0, 0.0, 0.0);
     (frame.nav_y, frame.update_y, frame.settings_y) = (-6.0, -6.0, -6.0);

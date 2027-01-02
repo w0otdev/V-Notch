@@ -104,6 +104,7 @@ impl SpotlightMouse<'_> {
             _ => {}
         }
         self.input.model.sync_chat_motion(now);
+        self.input.model.chat_motion.drag((x, y));
         Ok(())
     }
 
@@ -129,10 +130,14 @@ impl SpotlightMouse<'_> {
             return Ok(());
         };
         let hit = menu.hit(x, y);
+        if message == WM_MOUSEMOVE {
+            menu.buttons.drag((x, y));
+        }
         match message {
             WM_LBUTTONDOWN if hit.is_some() => {
                 menu.set_focus(hit, now, reduced);
                 menu.set_pressed(hit, now, reduced);
+                menu.buttons.drag((x, y));
                 // SAFETY: The event runs on the UI thread that owns this live capture window.
                 unsafe { SetCapture(self.input.shell.host.hwnd) };
             }

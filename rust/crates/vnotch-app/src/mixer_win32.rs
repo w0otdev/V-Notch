@@ -43,7 +43,7 @@ impl Session {
         if let Some(write) = view.mixer.press(point, now) {
             worker.send(write);
         }
-        if view.mixer.dragging() {
+        if view.mixer.dragging() || view.mixer.holding_button() {
             // SAFETY: Capture belongs to this window's input thread.
             unsafe { SetCapture(hwnd) };
         }

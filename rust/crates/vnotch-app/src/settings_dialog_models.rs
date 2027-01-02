@@ -117,8 +117,13 @@ impl ModelJobs {
         Ok(())
     }
 
-    pub(super) fn model_progress(&mut self, editor: &mut Editor, progress: u8) -> Effect {
-        if !self.update_progress(&mut editor.model, progress) {
+    pub(super) fn model_progress(
+        &mut self,
+        editor: &mut Editor,
+        progress: u8,
+        runtime: bool,
+    ) -> Effect {
+        if !self.update_progress(&mut editor.model, progress, runtime) {
             return Effect::None;
         }
         if editor.section == Section::Translation || editor.searching() {
@@ -175,11 +180,20 @@ impl ModelJobs {
         &mut self,
         model: &mut crate::settings_editor::ModelPanel,
         progress: u8,
+        runtime: bool,
     ) -> bool {
-        if model.percent == progress {
+        let was_runtime = model.stage == ModelStage::Runtime;
+        if model.percent == progress && was_runtime == runtime {
             return false;
         }
         model.percent = progress;
+        if runtime {
+            model.stage = ModelStage::Runtime;
+            return true;
+        }
+        if was_runtime {
+            self.model_tick = Some((std::time::Instant::now(), 0));
+        }
         model.stage = match progress {
             0 => ModelStage::Connecting,
             100.. => ModelStage::Verifying,
@@ -348,7 +362,10 @@ impl ModelPanel<'_> {
             }
             return Ok(());
         }
-        if operation == Operation::Download && self.input.editor.data.enable_local_only_mode {
+        if operation == Operation::Download
+            && (self.input.editor.data.enable_local_only_mode
+                || self.input.editor.baseline().enable_local_only_mode)
+        {
             self.input.editor.model.status = Some("translation.downloadBlocked");
             return Ok(());
         }
@@ -447,8 +464,10 @@ impl ModelPanel<'_> {
         let result = match job.reply.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => {
-                let progress = job.percent();
-                return self.models.model_progress(self.input.editor, progress);
+                let (progress, runtime) = job.progress();
+                return self
+                    .models
+                    .model_progress(self.input.editor, progress, runtime);
             }
             Err(TryRecvError::Disconnected) => Err("translation.installUnexpected"),
         };

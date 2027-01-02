@@ -193,8 +193,7 @@ impl PageSwitch<'_> {
         } else {
             self.curve.apple_out(progress(elapsed, 500.0))
         };
-        frame.width = mix(from.width, width, resize);
-        frame.height = mix(from.height, height, resize);
+        frame.morph_from(&from, (width, height, 24.0), resize);
         frame.page = target;
         frame.timer_restart = None;
         frame.aux_collapse_delta = 0.0;

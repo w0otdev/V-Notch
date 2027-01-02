@@ -47,10 +47,8 @@ mod tests {
         notes.activate(Hit::Confirm, 1.);
         notes.activate(Hit::New, 2.);
         notes.insert("Họp\r\nĐầu việc", 3.);
-        notes.activate(Hit::Field(Field::Reminder), 4.);
-        notes.insert("10m", 5.);
-        notes.activate(Hit::Remind, 6.);
-        let due = notes.book.notes[0].reminder.unwrap();
+        let due = 123;
+        notes.book.notes[0].reminder = Some(due);
         notes.activate(Hit::Group(None), 7.);
         notes.activate(Hit::New, 8.);
         notes.insert("B", 9.);
@@ -90,43 +88,225 @@ mod tests {
     }
 
     #[test]
-    fn invalid_or_zero_times_never_schedule_and_past_hours_roll_forward() {
-        let now = 1_735_732_800;
-        assert_eq!(parse_reminder("in 10m", now), Some(now + 600));
-        assert_eq!(parse_reminder("1h", now), Some(now + 3600));
-        for text in [
-            "",
-            "-1m",
-            "0m",
-            "25:61",
-            "1:99",
-            "99999999999999999h",
-            "foo",
-        ] {
-            assert!(parse_reminder(text, now).is_none());
-        }
-        let time = crate::settings_editor::local_system_time(now * 1000).unwrap();
-        let same = format!("at {:02}:{:02}", time.wHour, time.wMinute);
-        assert!(parse_reminder(&same, now).unwrap() > now);
+    fn title_and_body_are_independent_and_open_at_the_end() {
+        let mut notes = opened();
+        notes.activate(Hit::New, 0.);
+        notes.activate(Hit::Field(Field::Title), 1.);
+        notes.insert("Đi chợ", 2.);
+        assert_eq!(notes.body(), "");
+        notes.activate(Hit::Field(Field::Body), 3.);
+        notes.insert("Cà chua", 4.);
+        notes.activate(Hit::Field(Field::Search), 5.);
+        notes.insert("CHỢ", 6.);
+        assert_eq!(notes.visible, [0]);
+        notes.activate(Hit::Row(0), 7.);
+        assert_eq!(notes.field.caret, notes.body().len());
+        notes.insert(" 🍅", 8.);
+        assert_eq!(notes.body(), "Cà chua 🍅");
+        assert_eq!(notes.text(Field::Title), "Đi chợ");
+        notes.activate(Hit::Field(Field::Title), 9.);
+        notes.select_all(10.);
+        notes.insert("  ", 11.);
+        assert_eq!(notes.book.notes[0].display_title("Untitled"), "Untitled");
+        assert_eq!(
+            notes.book.notes[0].display_title("Không có tiêu đề"),
+            "Không có tiêu đề"
+        );
     }
 
     #[test]
-    fn reminder_validation_cancellation_and_delete_guards_preserve_the_note() {
+    fn editing_an_untitled_note_keeps_the_displayed_name_until_replaced() {
+        let mut notes = opened();
+        notes.untitled_label = "Không có tiêu đề".into();
+        notes.activate(Hit::Field(Field::Body), 0.);
+        notes.insert("Nội dung", 1.);
+        notes.activate(Hit::Field(Field::Title), 2.);
+        assert_eq!(notes.selected_text(), "Không có tiêu đề");
+        notes.blur(3.);
+        assert!(notes.book.notes[0].title.is_empty());
+        notes.activate(Hit::Field(Field::Title), 4.);
+        notes.insert("Đi chợ", 5.);
+        notes.activate(Hit::Field(Field::Body), 6.);
+        notes.activate(Hit::Field(Field::Title), 7.);
+        notes.place("Đi".len(), false, 8.);
+        notes.insert(" ra", 9.);
+        assert_eq!(notes.text(Field::Title), "Đi ra chợ");
+        notes.escape(10.);
+        assert_eq!(notes.text(Field::Title), "Đi chợ");
+        assert_eq!(notes.body(), "Nội dung");
+    }
+
+    #[test]
+    fn undo_and_caret_follow_the_edited_field_and_note() {
+        let mut notes = opened();
+        notes.activate(Hit::Field(Field::Title), 0.);
+        notes.insert("Công việc", 1.);
+        notes.activate(Hit::Field(Field::Body), 2.);
+        notes.insert("A🌱B", 3.);
+        notes.place(1, false, 4.);
+        notes.insert("đ", 5.);
+        notes.activate(Hit::Field(Field::Title), 6.);
+        notes.insert(" mới", 7.);
+        notes.history_step(false, 8.);
+        assert_eq!(notes.text(Field::Title), "Công việc");
+        notes.activate(Hit::Field(Field::Body), 9.);
+        assert_eq!(notes.field.caret, "Ađ".len());
+        notes.history_step(false, 10.);
+        assert_eq!(notes.body(), "A🌱B");
+        assert_eq!(notes.field.caret, 1);
+        notes.history_step(true, 11.);
+        assert_eq!(notes.body(), "Ađ🌱B");
+        notes.activate(Hit::New, 12.);
+        notes.insert("Khác", 13.);
+        notes.activate(Hit::Row(1), 14.);
+        assert_eq!(notes.field.caret, "Ađ".len());
+        notes.history_step(false, 15.);
+        assert_eq!(notes.body(), "Ađ🌱B");
+        notes.activate(Hit::Delete, 16.);
+        notes.activate(Hit::Confirm, 17.);
+        assert_eq!(notes.body(), "Khác");
+    }
+
+    #[test]
+    fn editing_a_search_result_and_deleting_it_keeps_the_next_row_in_view() {
+        let mut notes = opened();
+        for text in ["A", "B", "C", "D", "E", "F", "G"] {
+            notes.activate(Hit::New, 1.);
+            notes.insert(text, 2.);
+        }
+        notes.activate(Hit::Field(Field::Search), 3.);
+        notes.insert("B", 4.);
+        notes.activate(Hit::Row(5), 5.);
+        notes.insert("!", 6.);
+        assert_eq!(notes.body(), "B!");
+        assert!(notes.list_scroll.value(6.) >= 2.);
+        notes.activate(Hit::Delete, 7.);
+        assert_eq!(notes.dialog_preview.as_str(), "B!");
+        notes.activate(Hit::Confirm, 8.);
+        assert_eq!(notes.body(), "A");
+        assert_eq!(notes.dialog_preview.as_str(), "B!");
+        notes.poll(200.);
+        assert!(notes.dialog_preview.is_empty());
+        assert_eq!(notes.list_scroll.value(8.), 2.);
+        notes.activate(Hit::Delete, 300.);
+        notes.activate(Hit::Confirm, 301.);
+        assert_eq!(notes.body(), "C");
+        assert_eq!(notes.list_scroll.value(301.), 1.);
+    }
+
+    #[test]
+    fn delete_dialog_animates_in_both_directions_and_respects_reduced_motion() {
+        let mut notes = opened();
+        notes.activate(Hit::New, 0.);
+        notes.insert("A", 1.);
+        notes.activate(Hit::Delete, 50.);
+        assert!(notes.dialog_scale(50.).unwrap() < notes.dialog_scale(150.).unwrap());
+        assert_eq!(notes.dialog_scale(400.), Some(1.));
+        notes.escape(400.);
+        assert_eq!(notes.focus, Some(Field::Body));
+        assert!(notes.dialog_scale(520.).unwrap() < 1.);
+        assert!(notes.animating(520.));
+        assert!(notes.dialog_scale(650.).is_none());
+        notes.set_reduced(true);
+        notes.activate(Hit::Delete, 700.);
+        assert_eq!(notes.dialog_scale(700.), Some(1.));
+        notes.escape(701.);
+        assert!(notes.dialog_scale(701.).is_none());
+        assert!(!notes.animating(701.));
+    }
+
+    #[test]
+    fn cancelling_delete_during_opening_keeps_the_current_scale_and_caret() {
+        let mut notes = opened();
+        notes.activate(Hit::Field(Field::Title), 0.);
+        notes.insert("Hẹn", 1.);
+        notes.activate(Hit::Field(Field::Body), 2.);
+        notes.insert("Nội dung", 3.);
+        notes.place(1, false, 4.);
+        notes.activate(Hit::Delete, 10.);
+        assert_eq!(notes.dialog_preview.as_str(), "Hẹn");
+        let scale = notes.dialog_scale(50.).unwrap();
+        notes.activate(Hit::Cancel, 50.);
+        assert!((notes.dialog_scale(50.).unwrap() - scale).abs() < f64::EPSILON);
+        assert_eq!(notes.focus, Some(Field::Body));
+        assert_eq!(notes.field.caret, 1);
+    }
+
+    #[test]
+    fn rejected_new_note_does_not_replace_the_old_selection() {
+        let mut notes = opened();
+        for _ in 0..MAX_NOTES {
+            notes.activate(Hit::New, 0.);
+            notes.insert("old", 1.);
+        }
+        notes.select_all(2.);
+        notes.activate(Hit::New, 3.);
+        notes.insert("new", 4.);
+        assert_eq!(notes.body(), "old");
+        assert_eq!(notes.error, Some("notes.limit"));
+    }
+
+    #[test]
+    fn cancelling_or_undoing_the_first_edit_returns_to_a_draft() {
+        let mut notes = opened();
+        notes.activate(Hit::Field(Field::Title), 0.);
+        notes.insert("title", 1.);
+        notes.escape(2.);
+        assert!(notes.book.notes.is_empty());
+        notes.activate(Hit::Field(Field::Body), 3.);
+        notes.insert("body", 4.);
+        notes.history_step(false, 5.);
+        assert!(notes.book.notes.is_empty());
+        notes.history_step(true, 6.);
+        assert_eq!(notes.body(), "body");
+        notes.leave(7.);
+        notes.activate(Hit::Row(0), 8.);
+        notes.select_all(9.);
+        notes.erase(true, Modifiers::default(), 10.);
+        assert_eq!(notes.book.notes.len(), 1);
+    }
+
+    #[test]
+    fn invalid_reminder_is_discarded_on_blur_and_old_schedule_can_be_cancelled() {
+        let mut notes = opened();
+        notes.activate(Hit::New, 0.);
+        notes.insert("body", 1.);
+        notes.book.notes[0].reminder = Some(123);
+        notes.activate(Hit::Field(Field::Reminder), 2.);
+        notes.insert("25:00", 3.);
+        notes.activate(Hit::Remind, 4.);
+        assert_eq!(notes.error, Some("notes.invalidTime"));
+        notes.blur(5.);
+        assert_eq!(notes.text(Field::Reminder), "");
+        assert_eq!(notes.next_reminder(), Some(123));
+        notes.activate(Hit::ClearReminder, 6.);
+        assert_eq!(notes.next_reminder(), None);
+    }
+
+    #[test]
+    fn group_name_cannot_shadow_a_translated_filter() {
+        let mut notes = opened();
+        notes.all_label = "All".into();
+        notes.activate(Hit::AddGroup, 0.);
+        notes.insert("Alle", 1.);
+        notes.activate(Hit::Confirm, 2.);
+        assert!(notes.book.groups.is_empty());
+    }
+
+    #[test]
+    fn legacy_notes_keep_their_full_body() {
+        let note: Note =
+            serde_json::from_str(r#"{"group":null,"text":"Đi chợ","modified":1,"reminder":null}"#)
+                .unwrap();
+        assert_eq!(note.text, "Đi chợ");
+        assert_eq!(note.display_title("Untitled"), "Untitled");
+    }
+
+    #[test]
+    fn delete_guards_preserve_the_note() {
         let mut notes = opened();
         notes.activate(Hit::New, 1.);
         notes.insert("Đ", 2.);
-        notes.activate(Hit::Field(Field::Reminder), 3.);
-        notes.insert("1h", 4.);
-        notes.activate(Hit::Remind, 5.);
-        let due = notes.next_reminder();
-        assert!(due.is_some());
-        notes.activate(Hit::Field(Field::Reminder), 6.);
-        notes.insert("25:00", 7.);
-        notes.activate(Hit::Remind, 8.);
-        assert_eq!(notes.error, Some("notes.invalidTime"));
-        assert_eq!(notes.next_reminder(), due);
-        notes.activate(Hit::ClearReminder, 9.);
-        assert_eq!(notes.next_reminder(), None);
         notes.activate(Hit::Delete, 10.);
         notes.activate(Hit::Field(Field::Search), 11.);
         notes.activate(Hit::Confirm, 12.);
@@ -134,28 +314,6 @@ mod tests {
         notes.leave(13.);
         assert!(notes.persistence.dirty_at.is_some_and(|due| due <= 13.));
         assert!(notes.focus.is_none() && notes.selected.is_none());
-    }
-
-    #[test]
-    fn reminder_edit_can_be_abandoned_without_clearing_the_saved_time() {
-        let mut notes = opened();
-        notes.activate(Hit::New, 0.);
-        notes.insert("Đề mục", 1.);
-        notes.activate(Hit::Remind, 2.);
-        assert_eq!(notes.focus, Some(Field::Reminder));
-        assert!(notes.error.is_none());
-        notes.insert("1h", 3.);
-        notes.activate(Hit::Remind, 4.);
-        let saved = notes.next_reminder();
-        assert!(saved.is_some());
-        notes.activate(Hit::Field(Field::Reminder), 5.);
-        notes.insert("20m", 6.);
-        notes.escape(7.);
-        assert!(notes.reminder.is_empty());
-        assert_eq!(notes.next_reminder(), saved);
-        notes.activate(Hit::ClearReminder, 8.);
-        assert!(notes.next_reminder().is_none());
-        assert_eq!(notes.body(), "Đề mục");
     }
 
     #[test]
@@ -177,6 +335,7 @@ mod tests {
         for due in [20, 10, 10] {
             notes.book.notes.push(Note {
                 group: None,
+                title: String::new(),
                 text: String::new(),
                 modified: 0,
                 reminder: Some(due),
@@ -221,12 +380,14 @@ mod tests {
 use crate::motion::{Curve, PressBounce, ValueTween};
 use crate::notes_store::{Reply, Store};
 use crate::text_field::{Modifiers, TextField, TextMove};
+use crate::window::{Glide, Scalar};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::Duration;
 use zeroize::{Zeroize, Zeroizing};
 
 const MAX_NOTES: usize = 256;
+const MAX_TITLE: usize = 256;
 const MAX_BODY: usize = 16 * 1024;
 const MAX_GROUPS: usize = 32;
 const MAX_NAME: usize = 96;
@@ -236,13 +397,33 @@ const SAVE_DELAY: f64 = 350.0;
 #[serde(deny_unknown_fields)]
 pub struct Note {
     pub group: Option<usize>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
     pub text: String,
     pub modified: i64,
     pub reminder: Option<i64>,
 }
 
+impl Note {
+    pub fn display_title<'a>(&'a self, fallback: &'a str) -> &'a str {
+        let title = self.title.trim();
+        if title.is_empty() { fallback } else { title }
+    }
+
+    pub fn excerpt(&self) -> &str {
+        let line = self
+            .text
+            .lines()
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .unwrap_or_default();
+        &line[..line.floor_char_boundary(line.len().min(MAX_TITLE))]
+    }
+}
+
 impl Drop for Note {
     fn drop(&mut self) {
+        self.title.zeroize();
         self.text.zeroize();
     }
 }
@@ -279,6 +460,8 @@ impl Book {
         }
         for note in &self.notes {
             if note.group.is_some_and(|index| index >= self.groups.len())
+                || note.title.len() > MAX_TITLE
+                || note.title.chars().any(char::is_control)
                 || note.text.len() > MAX_BODY
                 || note
                     .text
@@ -299,9 +482,10 @@ impl Book {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Field {
     Search,
+    Reminder,
     Group,
     Body,
-    Reminder,
+    Title,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -311,28 +495,43 @@ pub enum Hit {
     AddGroup,
     Group(Option<usize>),
     Row(usize),
-    Remind,
-    ClearReminder,
     Delete,
     Confirm,
     Cancel,
+    Remind,
+    ClearReminder,
     ClearSearch,
     Retry,
 }
 
+#[derive(Default)]
 struct Feedback {
-    hover: ValueTween,
-    focus: ValueTween,
+    hover: Scalar,
+    lift: ValueTween,
+    focus: Scalar,
     bounce: PressBounce,
 }
 
-impl Default for Feedback {
-    fn default() -> Self {
-        Self {
-            hover: ValueTween::snap(0., Curve::AppleOut),
-            focus: ValueTween::snap(0., Curve::AppleOut),
-            bounce: PressBounce::default(),
+struct Edit {
+    text: Zeroizing<String>,
+    caret: usize,
+    anchor: Option<usize>,
+    at_wrap_end: bool,
+}
+
+#[derive(Default)]
+struct History {
+    undo: Vec<Edit>,
+    redo: Vec<Edit>,
+}
+
+impl History {
+    fn record(&mut self, edit: Edit) {
+        if self.undo.len() >= 64 {
+            self.undo.remove(0);
         }
+        self.undo.push(edit);
+        self.redo.clear();
     }
 }
 
@@ -340,18 +539,42 @@ impl Default for Feedback {
 pub struct Persistence {
     pub ready: bool,
     pub failed: bool,
+    pub conflict: bool,
     store: Option<Store>,
     dirty_at: Option<f64>,
     busy: bool,
+    retry: bool,
+}
+
+struct ReadingPosition {
+    caret: usize,
+    at_wrap_end: bool,
+    scroll: f64,
 }
 
 #[derive(Default)]
 pub struct Editor {
+    positions: Vec<Option<ReadingPosition>>,
+    title_seed: Option<String>,
+    original_title: Option<(Zeroizing<String>, i64)>,
+    body_history: History,
+    title_history: History,
+    newly_created: bool,
     pub draft: bool,
     pub follow_caret: bool,
     pub at_wrap_end: bool,
     pub layout_revision: u64,
     pub body_scroll: ValueTween,
+}
+
+impl Editor {
+    fn history(&mut self, field: Field) -> Option<&mut History> {
+        match field {
+            Field::Body => Some(&mut self.body_history),
+            Field::Title => Some(&mut self.title_history),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -364,21 +587,23 @@ pub struct Notes {
     pub selected: Option<usize>,
     pub group: Option<usize>,
     pub all_label: String,
+    pub untitled_label: String,
     pub focus: Option<Field>,
     pub field: TextField,
     pub pending_char: Option<u16>,
     pub confirming: bool,
+    pub dialog_preview: Zeroizing<String>,
+    dialog_start: Option<(f64, f64)>,
+    pub(crate) dialog_morph: crate::menu_motion::DialogMorph,
+    reminder: Zeroizing<String>,
     pub search: Zeroizing<String>,
     pub group_name: Zeroizing<String>,
-    pub reminder: Zeroizing<String>,
     pub reduced: bool,
     pub list_scroll: ValueTween,
     pub group_scroll: ValueTween,
-    pub reveal: ValueTween,
-    pub list_reveal: ValueTween,
-    pub group_reveal: ValueTween,
-    pub footer_reveal: ValueTween,
-    pub confirm_reveal: ValueTween,
+    pub group_indicator: Glide,
+    pub row_indicator: Glide,
+    pub row_hover: Glide,
     pub leaving: bool,
     feedback: HashMap<Hit, Feedback>,
 }
@@ -449,6 +674,22 @@ fn parse_reminder(value: &str, now: i64) -> Option<i64> {
     now.checked_add(seconds)
 }
 
+fn reserved_group(name: &str) -> bool {
+    static LABELS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let labels = LABELS.get_or_init(|| {
+        let locale = vnotch_core::i18n::LocaleService::new(&[]);
+        locale
+            .available_languages()
+            .into_iter()
+            .map(|entry| {
+                locale.set_language(&entry.code);
+                locale.get("notes.all").to_lowercase()
+            })
+            .collect()
+    });
+    labels.contains(&name.to_lowercase())
+}
+
 impl Notes {
     #[cfg(test)]
     pub(crate) fn open_for_test(profile: &std::path::Path) -> crate::Result<Self> {
@@ -488,17 +729,17 @@ impl Notes {
             Reply::Opened(book) => {
                 self.book = book;
                 self.persistence.ready = true;
-                self.group_reveal = self.entrance(now);
-                self.footer_reveal = self.entrance(now);
                 self.select(None, now);
                 self.filter(now);
             }
             Reply::Saved => {
+                self.persistence.conflict = false;
                 self.persistence.failed = false;
             }
-            Reply::Failed => {
+            Reply::Failed | Reply::Conflict => {
+                self.persistence.conflict = matches!(reply, Reply::Conflict);
                 self.persistence.failed = true;
-                if self.confirming {
+                if self.confirming || self.focus == Some(Field::Reminder) {
                     self.blur(now);
                 }
             }
@@ -506,6 +747,12 @@ impl Notes {
     }
 
     pub fn poll(&mut self, now: f64) -> bool {
+        if !self.confirming && self.dialog_elapsed(now).is_none() {
+            self.dialog_start = None;
+            if !self.dialog_preview.is_empty() {
+                self.dialog_preview.zeroize();
+            }
+        }
         let mut changed = false;
         if self.persistence.busy
             && let Some(store) = &self.persistence.store
@@ -527,14 +774,15 @@ impl Notes {
                 .is_some_and(|deadline| deadline <= now)
         {
             self.persistence.dirty_at = None;
+            let retry = std::mem::take(&mut self.persistence.retry);
             self.persistence.busy = self
                 .persistence
                 .store
                 .as_ref()
-                .is_some_and(|store| store.save(&self.book));
+                .is_some_and(|store| store.save(&self.book, retry));
             if !self.persistence.busy {
                 self.persistence.failed = true;
-                if self.confirming {
+                if self.confirming || self.focus == Some(Field::Reminder) {
                     self.blur(now);
                 }
             }
@@ -586,22 +834,45 @@ impl Notes {
         if index < self.book.notes.len() {
             self.leave(now);
             self.select(Some(index), now);
-            self.list_scroll = ValueTween::snap(
-                crate::canvas::layout_count(index.min(self.visible.len().saturating_sub(4))),
-                Curve::AppleOut,
-            );
+            self.reveal_selection(crate::canvas::layout_count(index));
         }
+    }
+
+    fn reveal_selection(&mut self, offset: f64) {
+        let Some(slot) = self
+            .visible
+            .iter()
+            .position(|&id| Some(id) == self.selected)
+        else {
+            return;
+        };
+        let first = slot.saturating_sub(3);
+        let last = slot.min(self.visible.len().saturating_sub(4));
+        self.list_scroll = ValueTween::snap(
+            offset.clamp(
+                crate::canvas::layout_count(first),
+                crate::canvas::layout_count(last),
+            ),
+            Curve::AppleOut,
+        );
     }
 
     pub fn set_reduced(&mut self, reduced: bool) {
         self.reduced = reduced;
         if reduced {
             self.feedback.clear();
-            self.reveal = ValueTween::snap(1.0, Curve::AppleOut);
-            self.list_reveal = self.reveal;
-            self.group_reveal = self.reveal;
-            self.footer_reveal = self.reveal;
-            self.confirm_reveal = ValueTween::snap(f64::from(self.confirming), Curve::AppleOut);
+            self.dialog_start = None;
+            for glide in [
+                &mut self.row_indicator,
+                &mut self.row_hover,
+                &mut self.group_indicator,
+            ] {
+                if glide.alpha.target() > 0. {
+                    glide.snap_to(Some((glide.y.target(), glide.height.target())));
+                } else {
+                    glide.clear();
+                }
+            }
             for scroll in [
                 &mut self.list_scroll,
                 &mut self.editor.body_scroll,
@@ -612,24 +883,37 @@ impl Notes {
         }
     }
 
+    fn dialog_elapsed(&self, now: f64) -> Option<f64> {
+        let elapsed = (now - self.dialog_start?.0) / 1000.;
+        let duration = if self.confirming {
+            crate::dialogs::CONFIRM_OPEN
+        } else {
+            crate::dialogs::CONFIRM_CLOSE
+        };
+        (elapsed < duration).then_some(elapsed)
+    }
+
+    pub fn dialog_scale(&self, now: f64) -> Option<f64> {
+        match self.dialog_elapsed(now) {
+            Some(t) => Some(
+                self.dialog_start?.1 * crate::dialogs::confirmation_pose(t, !self.confirming).scale,
+            ),
+            None => self.confirming.then_some(1.),
+        }
+    }
+
     pub fn animating(&self, now: f64) -> bool {
         self.list_scroll.animating(now)
             || self.group_scroll.animating(now)
+            || self.group_indicator.moving(now)
+            || self.row_indicator.moving(now)
+            || self.row_hover.moving(now)
+            || self.dialog_elapsed(now).is_some()
             || self.editor.body_scroll.animating(now)
-            || self.reveal.animating(now)
-            || self.list_reveal.animating(now)
-            || self.group_reveal.animating(now)
-            || self.footer_reveal.animating(now)
-            || self.confirm_reveal.animating(now)
-            || self.feedback.values().any(|f| {
-                f.bounce.animating(now) || f.hover.animating(now) || f.focus.animating(now)
-            })
-    }
-
-    fn entrance(&self, now: f64) -> ValueTween {
-        let mut value = ValueTween::snap(0.0, Curve::AppleOut);
-        value.set(1.0, now, if self.reduced { 0.0 } else { 260.0 });
-        value
+            || self
+                .feedback
+                .values()
+                .any(|f| f.bounce.animating(now) || f.hover.moving(now) || f.focus.moving(now))
     }
 
     pub fn pose(&self, hit: Hit, now: f64) -> (f64, f64, f64) {
@@ -642,12 +926,17 @@ impl Notes {
         let Some(item) = self.feedback.get(&hit) else {
             return (0., f64::from(active), 1.);
         };
-        let focus = if item.focus.animating(now) {
+        let focus = if item.focus.moving(now) {
             item.focus.value(now)
         } else {
             f64::from(active)
         };
-        (item.hover.value(now), focus, item.bounce.scale(now, 1.0))
+        let rest = if self.reduced || matches!(hit, Hit::Field(_) | Hit::Row(_)) {
+            1.0
+        } else {
+            1.0 + 0.04 * item.lift.value(now)
+        };
+        (item.hover.value(now), focus, item.bounce.scale(now, rest))
     }
 
     pub fn hover(&mut self, hit: Option<Hit>, now: f64) -> bool {
@@ -656,13 +945,23 @@ impl Notes {
         }
         let mut changed = false;
         for (key, state) in &mut self.feedback {
-            changed |= state.hover.set(
-                f64::from(Some(*key) == hit),
-                now,
-                if self.reduced { 0. } else { 150. },
-            );
+            let target = f64::from(Some(*key) == hit);
+            changed |= (state.hover.target() - target).abs() > f64::EPSILON;
+            state
+                .lift
+                .set_button(target, now, if self.reduced { 0.0 } else { 150.0 });
+            state
+                .hover
+                .set(target, now, if self.reduced { 0. } else { 150. });
         }
         changed
+    }
+
+    pub fn hovered_row(&self) -> Option<usize> {
+        self.feedback.iter().find_map(|(hit, state)| match hit {
+            Hit::Row(index) if state.hover.target() > 0. => Some(*index),
+            _ => None,
+        })
     }
 
     fn highlight(&mut self, hit: Hit, now: f64) {
@@ -675,6 +974,36 @@ impl Notes {
                     if self.reduced { 0. } else { 200. },
                 );
             }
+        }
+    }
+
+    pub fn hold_button(&mut self, hit: Hit, point: (f64, f64), now: f64) {
+        if !matches!(hit, Hit::Field(_)) {
+            let bounce = &mut self.feedback.entry(hit).or_default().bounce;
+            bounce.hold(now, 0.92, self.reduced);
+            bounce.drag(point);
+        }
+    }
+
+    pub fn drag_button(&mut self, hit: Hit, point: (f64, f64)) -> bool {
+        self.feedback
+            .get_mut(&hit)
+            .is_some_and(|f| f.bounce.drag(point))
+    }
+
+    pub fn release_button(&mut self, hit: Hit, now: f64) {
+        if let Some(item) = self.feedback.get_mut(&hit) {
+            item.bounce.release(now);
+        }
+    }
+
+    pub fn button_transform(&self, hit: Hit, now: f64) -> crate::motion::ButtonTransform {
+        crate::motion::ButtonTransform {
+            scale: self.pose(hit, now).2,
+            offset: self
+                .feedback
+                .get(&hit)
+                .map_or((0.0, 0.0), |item| item.bounce.offset(now)),
         }
     }
 
@@ -694,25 +1023,35 @@ impl Notes {
     pub fn leave(&mut self, now: f64) {
         self.begin_exit(now);
         self.leaving = false;
-        self.confirm_reveal = ValueTween::default();
         self.search.zeroize();
-        self.reminder.zeroize();
         self.group = None;
         self.group_scroll = ValueTween::default();
+        self.group_indicator.clear();
+        self.row_indicator.clear();
+        self.row_hover.clear();
+        self.dialog_start = None;
+        self.dialog_preview.zeroize();
         self.select(None, now);
         self.filter(now);
         self.feedback.clear();
     }
 
     pub fn blur(&mut self, now: f64) {
-        if self.focus == Some(Field::Group) {
-            self.group_reveal = self.entrance(now);
-        }
-        if self.confirming {
-            self.confirm_reveal
-                .set(0., now, if self.reduced { 0. } else { 180. });
-        }
         if let Some(field) = self.focus.take() {
+            if field == Field::Body
+                && let Some(index) = self.selected
+            {
+                self.editor
+                    .positions
+                    .resize_with(self.book.notes.len(), || None);
+                self.editor.positions[index] = Some(ReadingPosition {
+                    caret: self.field.caret,
+                    at_wrap_end: self.editor.at_wrap_end,
+                    scroll: self.editor.body_scroll.value(f64::MAX),
+                });
+            }
+            self.editor.title_seed = None;
+            self.editor.original_title = None;
             self.feedback
                 .entry(Hit::Field(field))
                 .or_default()
@@ -722,7 +1061,16 @@ impl Notes {
         self.field.reset(now);
         self.editor.at_wrap_end = false;
         self.pending_char = None;
-        self.confirming = false;
+        if self.confirming {
+            let scale = self.dialog_scale(now).unwrap_or(1.);
+            self.confirming = false;
+            self.dialog_morph.close(now);
+            self.dialog_start = (!self.reduced).then_some((now, scale));
+            if self.reduced {
+                self.dialog_preview.zeroize();
+            }
+        }
+        self.reminder.zeroize();
         self.group_name.zeroize();
         self.error = None;
     }
@@ -732,8 +1080,21 @@ impl Notes {
     }
 
     pub fn escape(&mut self, now: f64) {
-        if self.focus == Some(Field::Reminder) {
-            self.reminder.zeroize();
+        if self.confirming {
+            self.focus(Field::Body, now);
+            return;
+        }
+        if self.focus == Some(Field::Title)
+            && let Some(index) = self.selected
+            && let Some((mut title, modified)) = self.editor.original_title.take()
+            && self.book.notes[index].title != *title
+        {
+            let note = &mut self.book.notes[index];
+            std::mem::swap(&mut note.title, &mut title);
+            note.modified = modified;
+            self.editor.title_history = History::default();
+            self.restore_empty_draft(now);
+            self.changed(now);
         }
         if self.focus == Some(Field::Search) && !self.search.is_empty() {
             self.search.zeroize();
@@ -753,6 +1114,11 @@ impl Notes {
     pub fn text(&self, field: Field) -> &str {
         match field {
             Field::Body => self.body(),
+            Field::Title => self
+                .editor
+                .title_seed
+                .as_deref()
+                .unwrap_or_else(|| self.selected_note().map_or("", |note| note.title.as_str())),
             Field::Reminder => &self.reminder,
             Field::Search => &self.search,
             Field::Group => &self.group_name,
@@ -769,6 +1135,7 @@ impl Notes {
             .filter(|(_, note)| {
                 (self.group.is_none() || self.group == note.group)
                     && (query.is_empty()
+                        || Zeroizing::new(note.title.to_lowercase()).contains(query.as_str())
                         || Zeroizing::new(note.text.to_lowercase()).contains(query.as_str()))
             })
             .map(|(index, _)| index)
@@ -780,10 +1147,15 @@ impl Notes {
             self.select(None, now);
         }
         self.list_scroll = ValueTween::default();
-        self.list_reveal = self.entrance(now);
+        self.reveal_selection(0.);
     }
 
     fn select(&mut self, index: Option<usize>, now: f64) {
+        if self.selected != index || self.editor.draft {
+            self.editor.newly_created = false;
+            self.editor.body_history = History::default();
+            self.editor.title_history = History::default();
+        }
         if let Some(old) = self.selected
             && let Some(row) = self.feedback.get_mut(&Hit::Row(old))
         {
@@ -791,12 +1163,12 @@ impl Notes {
         }
         self.selected = index;
         self.editor.draft = false;
-        self.reminder.zeroize();
         self.confirming = false;
-        self.editor.body_scroll = ValueTween::default();
+        let scroll = index
+            .and_then(|i| self.editor.positions.get(i)?.as_ref())
+            .map_or(0., |position| position.scroll);
+        self.editor.body_scroll = ValueTween::snap(scroll, Curve::AppleOut);
         self.editor.layout_revision = self.editor.layout_revision.wrapping_add(1);
-        self.reveal = self.entrance(now);
-        self.footer_reveal = self.reveal;
         if let Some(id) = index {
             self.highlight(Hit::Row(id), now);
         }
@@ -806,7 +1178,28 @@ impl Notes {
         if self.focus != Some(field) {
             self.blur(now);
             self.focus = Some(field);
+            if field == Field::Title
+                && let Some(index) = self.selected
+            {
+                let note = &self.book.notes[index];
+                self.editor.original_title =
+                    Some((Zeroizing::new(note.title.clone()), note.modified));
+                if note.title.trim().is_empty() && !self.untitled_label.is_empty() {
+                    self.editor.title_seed = Some(self.untitled_label.clone());
+                    self.field.anchor = Some(0);
+                }
+            }
             self.field.caret = self.text(field).len();
+            if field == Field::Body
+                && let Some(index) = self.selected
+                && let Some(Some(position)) = self.editor.positions.get(index)
+            {
+                self.field.caret = self
+                    .body()
+                    .floor_char_boundary(position.caret.min(self.body().len()));
+                self.editor.at_wrap_end = position.at_wrap_end;
+            }
+            self.editor.follow_caret = matches!(field, Field::Body | Field::Title);
             self.highlight(Hit::Field(field), now);
         }
     }
@@ -814,6 +1207,7 @@ impl Notes {
     pub fn activate(&mut self, hit: Hit, now: f64) {
         if hit == Hit::Retry && self.persistence.failed {
             if self.persistence.ready {
+                self.persistence.retry = self.persistence.conflict;
                 self.changed(now);
                 self.persistence.dirty_at = Some(now);
             } else {
@@ -826,8 +1220,14 @@ impl Notes {
         }
         self.error = None;
         match hit {
-            Hit::Field(Field::Body) if self.selected.is_none() && !self.editor.draft => {}
-            Hit::Field(Field::Reminder) if self.selected.is_none() => {}
+            Hit::Field(field @ (Field::Body | Field::Title))
+                if self.selected.is_none() && !self.editor.draft =>
+            {
+                self.navigate(Hit::New, now);
+                if self.editor.draft {
+                    self.focus(field, now);
+                }
+            }
             Hit::Field(field) => self.focus(field, now),
             Hit::ClearSearch => {
                 self.search.zeroize();
@@ -852,24 +1252,27 @@ impl Notes {
             }
             Hit::AddGroup if self.book.groups.len() < MAX_GROUPS => {
                 self.focus(Field::Group, now);
-                self.group_reveal = self.entrance(now);
             }
-            Hit::AddGroup | Hit::New => self.error = Some("notes.limit"),
+            Hit::AddGroup | Hit::New => {
+                self.blur(now);
+                self.error = Some("notes.limit");
+            }
             Hit::Group(group) if group.is_none_or(|i| i < self.book.groups.len()) => {
                 self.blur(now);
                 self.feedback
                     .entry(Hit::Group(self.group))
                     .or_default()
-                    .focus = ValueTween::snap(1., Curve::AppleOut);
+                    .focus = Scalar::new(1.);
                 self.group = group;
                 self.highlight(hit, now);
                 self.filter(now);
             }
             Hit::Row(index) if self.visible.contains(&index) => {
-                self.blur(now);
-                self.select(Some(index), now);
+                if self.selected != Some(index) {
+                    self.blur(now);
+                    self.select(Some(index), now);
+                }
                 self.focus(Field::Body, now);
-                self.field.caret = 0;
             }
             _ => {}
         }
@@ -877,28 +1280,55 @@ impl Notes {
 
     fn note_action(&mut self, hit: Hit, now: f64) {
         match hit {
-            Hit::Remind => self.schedule(now),
-            Hit::ClearReminder => {
-                if let Some(index) = self.selected {
-                    self.book.notes[index].reminder = None;
-                    self.reminder.zeroize();
-                    self.blur(now);
-                    self.footer_reveal = self.entrance(now);
-                    self.changed(now);
+            Hit::ClearReminder | Hit::Remind => {
+                let Some(index) = self.selected else { return };
+                if hit == Hit::Remind && self.reminder.trim().is_empty() {
+                    self.focus(Field::Reminder, now);
+                    return;
                 }
-            }
-            Hit::Delete if self.selected.is_some() && !self.persistence.failed => {
+                let due = if hit == Hit::ClearReminder {
+                    None
+                } else if let Some(time) = parse_reminder(&self.reminder, unix_now()) {
+                    Some(time)
+                } else {
+                    self.error = Some("notes.invalidTime");
+                    return;
+                };
+                self.book.notes[index].reminder = due;
                 self.blur(now);
+                self.changed(now);
+            }
+            Hit::Delete if !self.persistence.failed => {
+                let Some(index) = self.selected else { return };
+                self.blur(now);
+                let note = &self.book.notes[index];
+                let excerpt = note.excerpt();
+                let fallback = if excerpt.is_empty() {
+                    self.untitled_label.as_str()
+                } else {
+                    excerpt
+                };
+                self.dialog_preview = Zeroizing::new(note.display_title(fallback).to_owned());
                 self.confirming = true;
-                self.confirm_reveal = self.entrance(now);
+                self.dialog_morph.open(now);
+                self.dialog_start = (!self.reduced).then_some((now, 1.));
             }
             Hit::Confirm if self.confirming => {
                 if let Some(index) = self.selected {
                     self.blur(now);
+                    let slot = self.visible.iter().position(|&id| id == index).unwrap_or(0);
+                    let offset = self.list_scroll.value(now);
                     self.book.notes.remove(index);
+                    if index < self.editor.positions.len() {
+                        self.editor.positions.remove(index);
+                    }
                     self.feedback.retain(|hit, _| !matches!(hit, Hit::Row(_)));
                     self.select(None, now);
                     self.filter(now);
+                    if let Some(&next) = self.visible.get(slot).or_else(|| self.visible.last()) {
+                        self.select(Some(next), now);
+                        self.reveal_selection(offset);
+                    }
                     self.changed(now);
                 }
             }
@@ -912,11 +1342,11 @@ impl Notes {
         let name = self.group_name.trim();
         if name.is_empty()
             || self.book.groups.len() >= MAX_GROUPS
+            || reserved_group(name)
             || std::iter::once(&self.all_label)
                 .chain(&self.book.groups)
                 .any(|used| used.to_lowercase() == name.to_lowercase())
         {
-            self.footer_reveal = self.entrance(now);
             self.error = Some("notes.invalidGroup");
             return;
         }
@@ -926,36 +1356,11 @@ impl Notes {
         self.changed(now);
     }
 
-    fn schedule(&mut self, now: f64) {
-        let Some(index) = self.selected else { return };
-        if self.reminder.trim().is_empty() {
-            self.focus(Field::Reminder, now);
-            return;
-        }
-        let Some(time) = parse_reminder(&self.reminder, unix_now()) else {
-            self.focus(Field::Reminder, now);
-            self.footer_reveal = self.entrance(now);
-            self.error = Some("notes.invalidTime");
-            return;
-        };
-        self.book.notes[index].reminder = Some(time);
-        self.reminder.zeroize();
-        self.blur(now);
-        self.changed(now);
-        self.footer_reveal = self.entrance(now);
-    }
-
     pub fn place(&mut self, byte: usize, extend: bool, now: f64) {
         if let Some(field) = self.focus {
-            let text = match field {
-                Field::Body => self
-                    .selected
-                    .map_or("", |idx| self.book.notes[idx].text.as_str()),
-                Field::Search => self.search.as_str(),
-                Field::Group => self.group_name.as_str(),
-                Field::Reminder => self.reminder.as_str(),
-            };
-            self.field.place(text, (byte, now), extend);
+            let mut cursor = std::mem::take(&mut self.field);
+            cursor.place(self.text(field), (byte, now), extend);
+            self.field = cursor;
             self.editor.at_wrap_end = false;
             self.editor.follow_caret = true;
         }
@@ -986,6 +1391,7 @@ impl Notes {
             let mut cursor = std::mem::take(&mut self.field);
             cursor.select_word(self.text(field), now);
             self.editor.at_wrap_end = false;
+            self.editor.follow_caret = true;
             self.field = cursor;
         }
     }
@@ -995,19 +1401,100 @@ impl Notes {
             .map_or("", |field| self.field.selected_text(self.text(field)))
     }
 
+    fn snapshot(&self, field: Field) -> Option<Edit> {
+        let note = self.selected_note()?;
+        let text = match field {
+            Field::Body => &note.text,
+            Field::Title => &note.title,
+            _ => return None,
+        };
+        Some(Edit {
+            text: Zeroizing::new(text.clone()),
+            caret: self.field.caret_pos(text),
+            anchor: self.field.anchor,
+            at_wrap_end: self.editor.at_wrap_end,
+        })
+    }
+
+    pub fn history_step(&mut self, redo: bool, now: f64) {
+        let Some(field) = self.focus else { return };
+        if redo
+            && self.editor.draft
+            && self
+                .editor
+                .history(field)
+                .is_some_and(|h| !h.redo.is_empty())
+        {
+            self.commit_draft(now);
+        }
+        let Some(current) = self.snapshot(field) else {
+            return;
+        };
+        let Some(history) = self.editor.history(field) else {
+            return;
+        };
+        let (from, to) = if redo {
+            (&mut history.redo, &mut history.undo)
+        } else {
+            (&mut history.undo, &mut history.redo)
+        };
+        let Some(mut edit) = from.pop() else { return };
+        to.push(current);
+        self.editor.title_seed = None;
+        if let Some(text) = self.buffer(field) {
+            std::mem::swap(text, &mut edit.text);
+            self.edited(field, None, now);
+            self.place(edit.caret, false, now);
+            self.field.anchor = edit.anchor;
+            self.editor.at_wrap_end = edit.at_wrap_end;
+            if !redo {
+                self.restore_empty_draft(now);
+            }
+        }
+    }
+
+    fn restore_empty_draft(&mut self, now: f64) {
+        if !self.editor.newly_created || self.selected != Some(0) {
+            return;
+        }
+        let note = &self.book.notes[0];
+        if !note.title.is_empty() || !note.text.is_empty() || note.reminder.is_some() {
+            return;
+        }
+        self.book.notes.remove(0);
+        self.editor.positions.remove(0);
+        self.feedback.retain(|hit, _| !matches!(hit, Hit::Row(_)));
+        self.selected = None;
+        self.editor.newly_created = false;
+        self.editor.draft = true;
+        self.editor.layout_revision = self.editor.layout_revision.wrapping_add(1);
+        self.filter(now);
+    }
+
     fn commit_draft(&mut self, now: f64) {
         self.search.zeroize();
+        self.editor.positions.insert(0, None);
         self.feedback.retain(|hit, _| !matches!(hit, Hit::Row(_)));
         self.book.notes.insert(
             0,
             Note {
                 group: self.group,
+                title: String::new(),
                 text: String::new(),
                 modified: unix_now(),
                 reminder: None,
             },
         );
+        let body_history = std::mem::take(&mut self.editor.body_history);
+        let title_history = std::mem::take(&mut self.editor.title_history);
         self.select(Some(0), now);
+        self.editor.body_history = body_history;
+        self.editor.title_history = title_history;
+        self.editor.newly_created = true;
+        if self.focus == Some(Field::Title) {
+            self.editor.original_title =
+                Some((Zeroizing::new(String::new()), self.book.notes[0].modified));
+        }
         self.filter(now);
     }
 
@@ -1034,6 +1521,7 @@ impl Notes {
         let Some(field) = self.focus else { return };
         let capacity = match field {
             Field::Body => MAX_BODY,
+            Field::Title => MAX_TITLE,
             Field::Group => MAX_NAME,
             _ => 256,
         };
@@ -1051,19 +1539,21 @@ impl Notes {
             self.error = Some("notes.limit");
             return;
         }
-        if field == Field::Body && self.editor.draft {
+        if matches!(field, Field::Body | Field::Title) && self.editor.draft {
             self.commit_draft(now);
         }
         let caret = range.start + clean.len();
+        let previous = self.snapshot(field);
         if let Some(text) = self.buffer(field) {
             text.replace_range(range, &clean);
             self.place(caret, false, now);
-            self.edited(field, now);
+            self.edited(field, previous, now);
         }
     }
 
     pub fn erase(&mut self, back: bool, mods: Modifiers, now: f64) {
         let Some(field) = self.focus else { return };
+        let previous = self.snapshot(field);
         let mut cursor = std::mem::take(&mut self.field);
         let changed = self.buffer(field).is_some_and(|text| {
             if back {
@@ -1074,7 +1564,7 @@ impl Notes {
         });
         self.field = cursor;
         if changed {
-            self.edited(field, now);
+            self.edited(field, previous, now);
         }
     }
 
@@ -1082,25 +1572,37 @@ impl Notes {
         match field {
             Field::Body => Some(&mut self.book.notes.get_mut(self.selected?)?.text),
             Field::Group => Some(&mut self.group_name),
-            Field::Search => Some(&mut self.search),
             Field::Reminder => Some(&mut self.reminder),
+            Field::Search => Some(&mut self.search),
+            Field::Title if self.editor.title_seed.is_some() => self.editor.title_seed.as_mut(),
+            Field::Title => Some(&mut self.book.notes.get_mut(self.selected?)?.title),
         }
     }
 
-    fn edited(&mut self, field: Field, now: f64) {
+    fn edited(&mut self, field: Field, previous: Option<Edit>, now: f64) {
         self.error = None;
         self.editor.at_wrap_end = false;
         self.editor.follow_caret = true;
         match field {
-            Field::Body => {
+            Field::Body | Field::Title => {
+                if let Some(previous) = previous
+                    && let Some(history) = self.editor.history(field)
+                {
+                    history.record(previous);
+                }
                 if let Some(index) = self.selected {
+                    if let Some(title) = self.editor.title_seed.take() {
+                        self.book.notes[index].title = title;
+                    }
                     self.book.notes[index].modified = unix_now();
                 }
                 if !self.search.is_empty() {
                     self.search.zeroize();
                     self.filter(now);
                 }
-                self.editor.layout_revision = self.editor.layout_revision.wrapping_add(1);
+                if field == Field::Body {
+                    self.editor.layout_revision = self.editor.layout_revision.wrapping_add(1);
+                }
                 self.changed(now);
             }
             Field::Search => self.filter(now),

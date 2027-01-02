@@ -64,12 +64,116 @@ impl NotchPosition {
     }
 }
 
+/// Optional native material overrides. Missing values follow the selected material.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct AdvancedGlass {
+    /// Dim in percent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dim: Option<i32>,
+    /// Dark override.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dark_face: Option<bool>,
+    /// Adaptive override.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adaptive: Option<bool>,
+    /// Adapt Content override.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adapt_to_content: Option<bool>,
+    /// Contrast override.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub increase_contrast: Option<bool>,
+    /// Reduce Transparency override.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reduce_transparency: Option<bool>,
+    /// Reduce Motion override.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reduce_motion: Option<bool>,
+    /// Light Angle in degrees.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub light_angle: Option<i32>,
+    /// Light Travel in degrees.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub light_travel: Option<i32>,
+    /// Rim Shade in percent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rim_shade: Option<i32>,
+    /// Hairline in percent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hairline: Option<i32>,
+    /// Outer Edge in percent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outer_edge: Option<i32>,
+    /// Light Power in percent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub light_power: Option<i32>,
+    /// Shadow Offset in points.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadow_offset: Option<i32>,
+    /// Tint Strength in percent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tint_strength: Option<i32>,
+    /// Tint Red channel (0–255).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tint_red: Option<i32>,
+    /// Tint Green channel (0–255).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tint_green: Option<i32>,
+    /// Tint Blue channel (0–255).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tint_blue: Option<i32>,
+    /// Light Lift in percent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub light_lift: Option<i32>,
+    /// Light Luminance in percent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub light_luminance: Option<i32>,
+    /// Light Luminance Mix in percent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub light_luminance_mix: Option<i32>,
+    /// Light Lighten in percent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub light_lighten: Option<i32>,
+    /// Light Darken To in percent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub light_darken_to: Option<i32>,
+    /// Light Darken in percent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub light_darken: Option<i32>,
+    /// Dark Lift in percent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dark_lift: Option<i32>,
+    /// Dark Luminance in percent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dark_luminance: Option<i32>,
+    /// Dark Luminance Mix in percent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dark_luminance_mix: Option<i32>,
+    /// Dark Lighten in percent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dark_lighten: Option<i32>,
+    /// Dark Darken To in percent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dark_darken_to: Option<i32>,
+    /// Dark Darken in percent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dark_darken: Option<i32>,
+}
+
 /// Liquid glass shader and compositor parameters (`LiquidGlassConfig`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct LiquidGlassConfig {
+    /// Native material and light controls.
+    pub advanced: AdvancedGlass,
     /// Gaussian background blur amount `[0.0, 1.0]`.
     pub blur_amount: f64,
+    /// Native glass appearance from clear (0) to tinted (1).
+    pub glass_tint: f64,
+    /// Use the dark face for glass that follows the color scheme.
+    pub dark_glass: bool,
+    /// Custom settings explicitly derived from a Regular material preset.
+    pub custom_regular: bool,
     /// Index of refraction `[0.0, 1.5]`.
     pub refraction: f64,
     /// Edge bend strength `[0.0, 10.0]`.
@@ -143,26 +247,30 @@ pub struct LiquidGlassConfig {
 impl Default for LiquidGlassConfig {
     #[allow(
         clippy::too_many_lines,
-        reason = "Flat 34-field LiquidGlassConfig::default() struct literal matching C# model"
+        reason = "Flat LiquidGlassConfig default values"
     )]
     fn default() -> Self {
         Self {
-            blur_amount: 0.3,
+            blur_amount: 0.15,
+            advanced: AdvancedGlass::default(),
+            glass_tint: 0.5,
+            dark_glass: false,
+            custom_regular: false,
             refraction: 1.0,
             edge_bend: 1.50,
-            chromatic_aberration: 0.20,
-            edge_highlight: 0.24,
+            chromatic_aberration: 0.12,
+            edge_highlight: 0.36,
             touch_light: 0.0,
             specular: 0.0,
             fresnel: 0.0,
-            distortion: 0.08,
+            distortion: 0.0,
             corner_radius: 20,
-            z_radius: 0.23,
+            z_radius: 0.26,
             opacity: 1.0,
-            saturation: 0.15,
-            brightness: -0.05,
-            shadow_opacity: 0.85,
-            shadow_spread: 24,
+            saturation: 0.05,
+            brightness: 0.0,
+            shadow_opacity: 0.35,
+            shadow_spread: 16,
             bevel_mode: 0,
             target_fps: 0,
             variant: 0,
@@ -172,7 +280,7 @@ impl Default for LiquidGlassConfig {
             refraction_c: 5.2,
             refraction_d: 6.9,
             f_power: 1.0,
-            noise: 0.04,
+            noise: 0.0,
             glow_weight: 0.692,
             glow_bias: -0.040,
             glow_edge0: 0.441,
@@ -186,11 +294,18 @@ impl Default for LiquidGlassConfig {
 }
 
 impl LiquidGlassConfig {
+    /// Effective material dimming in percent for the surface's default appearance.
+    pub fn dim_percent(&self, dark: bool) -> i32 {
+        let clear_dark = self.variant == 1 && self.advanced.dark_face.unwrap_or(dark);
+        self.advanced.dim.unwrap_or(if clear_dark { 35 } else { 0 })
+    }
+
     /// Compares two `LiquidGlassConfig` values using native `allow_nan_equal = true` semantics.
     #[inline]
     #[must_use]
     pub fn value_equals(&self, other: &Self) -> bool {
         self.flags_and_ints_eq(other)
+            && self.advanced == other.advanced
             && self.scalars_optical_eq(other)
             && self.scalars_refraction_eq(other)
             && extension_data_equals(&self.extension_data, &other.extension_data)
@@ -198,6 +313,9 @@ impl LiquidGlassConfig {
 
     fn scalars_optical_eq(&self, other: &Self) -> bool {
         approx_eq_f64(self.blur_amount, other.blur_amount, true)
+            && approx_eq_f64(self.glass_tint, other.glass_tint, true)
+            && self.dark_glass == other.dark_glass
+            && self.custom_regular == other.custom_regular
             && approx_eq_f64(self.refraction, other.refraction, true)
             && approx_eq_f64(self.edge_bend, other.edge_bend, true)
             && approx_eq_f64(self.chromatic_aberration, other.chromatic_aberration, true)
@@ -255,6 +373,8 @@ pub struct NotchSettings {
     pub enable_interaction_sounds: bool,
     /// Interaction sound volume `[0.0, 1.0]`.
     pub interaction_sound_volume: f64,
+    /// Reduce application motion in addition to system and battery preferences.
+    pub reduce_motion: bool,
     /// Last executed application version string.
     #[serde(deserialize_with = "deserialize_null_default")]
     pub last_run_version: String,
@@ -334,6 +454,15 @@ pub struct NotchSettings {
     /// Global clipboard drawer hotkey.
     #[serde(deserialize_with = "deserialize_null_default")]
     pub clipboard_hotkey: String,
+    /// Global shortcut for muting or unmuting the default microphone.
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub microphone_hotkey: String,
+    /// Global shortcut for collapsing the notch.
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub collapse_hotkey: String,
+    /// Global shortcut for expanding the notch.
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub expand_hotkey: String,
     /// Active live translation model ID.
     #[serde(deserialize_with = "deserialize_null_default")]
     pub translation_model_id: String,
@@ -654,7 +783,8 @@ impl Default for NotchSettings {
             settings_version: 0,
             invisible_mode: false,
             enable_interaction_sounds: true,
-            interaction_sound_volume: 0.55,
+            interaction_sound_volume: 0.0,
+            reduce_motion: false,
             last_run_version: String::new(),
             accent_color: "default".to_owned(),
             idle_widget: "none".to_owned(),
@@ -691,6 +821,9 @@ impl Default for NotchSettings {
             clipboard_capture_files: true,
             clipboard_capture_delay: 250,
             clipboard_hotkey: String::new(),
+            microphone_hotkey: String::new(),
+            collapse_hotkey: String::new(),
+            expand_hotkey: String::new(),
             translation_model_id: "small100-int8-v1".to_owned(),
             enable_live_translation: false,
             translation_ignore_fullscreen: true,
@@ -875,6 +1008,9 @@ fn idle_widget(value: &str) -> &'static str {
 }
 
 impl NotchSettings {
+    /// Audible fallback for invalid gain and explicit unmute at zero volume.
+    pub const FALLBACK_SOUND_VOLUME: f64 = 0.55;
+
     /// Resolve colors and widget selection before the UI creates brushes.
     #[must_use]
     pub fn notch_appearance(&self) -> NotchAppearance {
@@ -939,8 +1075,12 @@ impl NotchSettings {
         self.extension_data.remove("SpotifySpDc");
         self.normalize_notch_appearance();
         self.idle_opacity = clamp_double_fallback(self.idle_opacity, 0.0, 100.0, 100.0);
-        self.interaction_sound_volume =
-            clamp_double_fallback(self.interaction_sound_volume, 0.0, 1.0, 0.55);
+        self.interaction_sound_volume = clamp_double_fallback(
+            self.interaction_sound_volume,
+            0.0,
+            1.0,
+            Self::FALLBACK_SOUND_VOLUME,
+        );
         self.width = self.width.clamp(1, 8192);
         self.dynamic_island_width = self.dynamic_island_width.clamp(1, 8192);
         self.dynamic_island_height = self.dynamic_island_height.clamp(1, 8192);
@@ -1055,6 +1195,7 @@ impl NotchSettings {
         self.settings_version == o.settings_version
             && self.invisible_mode == o.invisible_mode
             && self.enable_interaction_sounds == o.enable_interaction_sounds
+            && self.reduce_motion == o.reduce_motion
             && self.width == o.width
             && self.dynamic_island_width == o.dynamic_island_width
             && self.dynamic_island_height == o.dynamic_island_height
@@ -1222,6 +1363,9 @@ impl NotchSettings {
             && str_bytes_eq(&self.notch_border_color, &o.notch_border_color)
             && str_bytes_eq(&self.monitor_device_id, &o.monitor_device_id)
             && str_bytes_eq(&self.clipboard_hotkey, &o.clipboard_hotkey)
+            && str_bytes_eq(&self.microphone_hotkey, &o.microphone_hotkey)
+            && str_bytes_eq(&self.collapse_hotkey, &o.collapse_hotkey)
+            && str_bytes_eq(&self.expand_hotkey, &o.expand_hotkey)
             && str_bytes_eq(&self.translation_model_id, &o.translation_model_id)
             && str_bytes_eq(
                 &self.translation_excluded_apps,
@@ -1830,6 +1974,27 @@ mod tests {
     }
 
     #[test]
+    fn advanced_glass_preserves_explicit_zero_and_normalizes_saved_values() {
+        let mut settings = NotchSettings::default();
+        let advanced = &mut settings.liquid_glass.advanced;
+        advanced.dim = Some(0);
+        advanced.dark_face = Some(false);
+        advanced.tint_red = Some(300);
+        advanced.light_angle = Some(-230);
+        settings.liquid_glass_custom = Some(settings.liquid_glass.clone());
+        let json = serde_json::to_string(&settings).unwrap();
+        let mut saved = NotchSettings::from_plain_json_str(&json).unwrap();
+        super::super::normalize::normalize_settings(&mut saved);
+        let advanced = &saved.liquid_glass.advanced;
+        assert_eq!(advanced.dim, Some(0));
+        assert_eq!(advanced.dark_face, Some(false));
+        assert_eq!(advanced.tint_red, Some(255));
+        assert_eq!(advanced.light_angle, Some(-180));
+        assert_eq!(advanced.hairline, None);
+        assert_eq!(&saved.liquid_glass_custom.unwrap().advanced, advanced);
+    }
+
+    #[test]
     fn new_glass_is_quiet_and_saved_optics_take_precedence() {
         let defaults = NotchSettings::default().liquid_glass;
         assert!(defaults.touch_light.abs() < f64::EPSILON);
@@ -1847,6 +2012,27 @@ mod tests {
     }
 
     #[test]
+    fn existing_settings_leave_new_shortcuts_unassigned_and_track_each_change() {
+        let saved = NotchSettings::from_plain_json_str(
+            r#"{"ClipboardHotkey":"Alt+F9","MicrophoneHotkey":null}"#,
+        )
+        .unwrap();
+        assert_eq!(saved.clipboard_hotkey, "Alt+F9");
+        assert!(saved.microphone_hotkey.is_empty());
+        assert!(saved.collapse_hotkey.is_empty());
+        assert!(saved.expand_hotkey.is_empty());
+        let mut draft = saved.clone_clean();
+        draft.microphone_hotkey = "Ctrl+Alt+M".into();
+        assert!(!saved.value_equals(&draft));
+        draft.microphone_hotkey.clear();
+        draft.collapse_hotkey = "Ctrl+Alt+Up".into();
+        assert!(!saved.value_equals(&draft));
+        draft.collapse_hotkey.clear();
+        draft.expand_hotkey = "Ctrl+Alt+Down".into();
+        assert!(!saved.value_equals(&draft));
+    }
+
+    #[test]
     fn explicit_null_liquid_glass_and_strings_deserialize_to_defaults() {
         let json = r#"{
             "SettingsVersion": 14,
@@ -1857,7 +2043,7 @@ mod tests {
             "Language": null
         }"#;
         let parsed = NotchSettings::from_plain_json_str(json).unwrap();
-        assert!((parsed.liquid_glass.blur_amount - 0.3).abs() < f64::EPSILON);
+        assert_eq!(parsed.liquid_glass, LiquidGlassConfig::default());
         assert_eq!(parsed.manual_city, "");
         assert!(NotchSettings::from_plain_json_str(r#"{"Width":null}"#).is_err());
     }

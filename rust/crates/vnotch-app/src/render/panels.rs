@@ -1,14 +1,126 @@
 use super::WIDTH;
-use super::layers::composite_scaled_layer;
+use super::layers::{composite_scaled_layer, composite_scaled_over, patch_target};
 use super::scratch::RenderScratch;
 use super::viewport::Viewport;
-use crate::canvas::Target;
+use crate::canvas::{Target, pixel_bound};
+use crate::clock::Clip;
 use crate::mixer_view::MixerView;
 use crate::motion::{Frame, MainView};
 use crate::timer_view::TimerView;
 use crate::widgets::Content;
 use image::RgbaImage;
+use vnotch_core::platform::NotchView;
 use windows_sys::Win32::Foundation::SYSTEMTIME;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn morphing_a_panel_preserves_its_pivot_and_settles_on_the_source() {
+        let mut output = RgbaImage::new(40, 40);
+        let mut scratch = RenderScratch::new();
+        for zoom in [0.8, 1.0] {
+            output.fill(0);
+            let target = Target {
+                image: &mut output,
+                origin: (0., 0.),
+                clip: Clip {
+                    left: 0,
+                    top: 0,
+                    right: 40,
+                    bottom: 40,
+                },
+                scale: 1.,
+                opacity: 1.,
+            };
+            draw_morphed_panel(target, &mut scratch, ((20., 20.), zoom), |target| {
+                for y in 5..35 {
+                    for x in 5..35 {
+                        target.image.put_pixel(x, y, image::Rgba([255; 4]));
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+            let span = |horizontal| {
+                (0..40)
+                    .filter(|&i| {
+                        let (x, y) = if horizontal { (i, 20) } else { (20, i) };
+                        output.get_pixel(x, y)[0] > 127
+                    })
+                    .count()
+            };
+            assert_eq!(output.get_pixel(20, 20)[0], 255);
+            if zoom < 1.0 {
+                assert!(span(true) > span(false));
+            } else {
+                assert_eq!((span(true), span(false)), (30, 30));
+            }
+        }
+    }
+
+    #[test]
+    fn notes_blur_stays_within_the_reveal_edges() {
+        let clip = Clip {
+            left: 20,
+            right: 120,
+            ..Clip::default()
+        };
+        let [left, right] = notes_edges(clip, 1.0);
+        assert_eq!((left.left, left.right), (20, 32));
+        assert_eq!((right.left, right.right), (108, 120));
+        let [left, right] = notes_edges(Clip { right: 26, ..clip }, 2.0);
+        assert_eq!((left.right, right.left), (23, 23));
+    }
+}
+
+pub(super) fn draw_morphed_panel(
+    target: Target<'_>,
+    scratch: &mut RenderScratch,
+    (pivot, zoom): ((f64, f64), f64),
+    draw: impl FnOnce(Target<'_>) -> crate::Result<()>,
+) -> crate::Result<()> {
+    if zoom == 1.0 {
+        return draw(target);
+    }
+    let clip = target.clip;
+    if clip.left >= clip.right || clip.top >= clip.bottom {
+        return Ok(());
+    }
+    let offset = (f64::from(clip.left), f64::from(clip.top));
+    let origin = (
+        target.origin.0 - offset.0 / target.scale,
+        target.origin.1 - offset.1 / target.scale,
+    );
+    let mut layer = scratch.take_patch((clip.right - clip.left, clip.bottom - clip.top));
+    let result = draw(patch_target(
+        &mut layer,
+        origin,
+        target.scale,
+        target.opacity,
+    ));
+    if result.is_ok() {
+        let center = (pivot.0 * target.scale, pivot.1 * target.scale);
+        composite_scaled_over(target.image, &layer, (offset, clip), (center, zoom));
+    }
+    scratch.patch_scratch = layer;
+    result
+}
+
+fn notes_edges(clip: Clip, scale: f64) -> [Clip; 2] {
+    let band = pixel_bound((12.0 * scale).round()).min(clip.right.saturating_sub(clip.left) / 2);
+    [
+        Clip {
+            right: clip.left + band,
+            ..clip
+        },
+        Clip {
+            left: clip.right - band,
+            ..clip
+        },
+    ]
+}
 
 #[derive(Default)]
 pub(super) struct PagePanels {
@@ -209,11 +321,8 @@ impl<'a> PanelPass<'a> {
         let target = Target {
             clip,
             image: self.surface,
-            origin: (
-                (center + frame.timer_x) / zoom - 300.0,
-                (top + dy + 188.0) / zoom - 188.0,
-            ),
-            scale: self.viewport.scale * zoom,
+            origin: (center + frame.timer_x - 300.0, top + dy),
+            scale: self.viewport.scale,
             opacity: frame.timer_alpha,
         };
         let content = Content {
@@ -222,7 +331,10 @@ impl<'a> PanelPass<'a> {
             time,
             locale: self.locale,
         };
-        page.draw(target, &content)
+        let pivot = (center + frame.timer_x, top + dy + 188.0);
+        draw_morphed_panel(target, self.scratch, (pivot, zoom), |target| {
+            page.draw(target, &content)
+        })
     }
 
     fn mixer_panel(
@@ -255,10 +367,13 @@ impl<'a> PanelPass<'a> {
 
     fn notes_panel(&mut self, frame: &Frame, top: f64, view: &MainView) -> crate::Result<()> {
         let center = f64::from(WIDTH) * 0.5 + frame.notes_x;
+        let progress = frame.notes_alpha.clamp(0., 1.);
+        let opening = progress < 1.0 && view.target() == NotchView::Notes && !view.reduced();
+        let width = frame.width * progress;
         let clip = self.viewport.clip(
-            center - frame.width * 0.5,
+            center - width * 0.5,
             top + 32.0,
-            (frame.width, (frame.height - 40.0).max(0.0)),
+            (width, (frame.height - 40.0).max(0.0)),
         );
         if self.panels.notes.is_none() {
             self.panels.notes = Some(crate::notes_view::View::new(self.dpi)?);
@@ -269,9 +384,16 @@ impl<'a> PanelPass<'a> {
                 clip,
                 scale: self.viewport.scale,
                 origin: (center - crate::notes_view::SIZE.0 * 0.5, top),
-                opacity: frame.notes_alpha,
+                opacity: 1.0,
             };
             page.draw(target, (view, self.locale), frame.now)?;
+            if opening && view.settings.enable_blur_effects {
+                let radius = 4.5 * (1.0 - progress.powi(4));
+                for edge in notes_edges(clip, self.viewport.scale) {
+                    self.scratch
+                        .blur_patch((self.surface, self.viewport), edge, radius);
+                }
+            }
         }
         Ok(())
     }
@@ -316,14 +438,14 @@ impl<'a> PanelPass<'a> {
             let target = Target {
                 clip,
                 image: self.surface,
-                origin: (
-                    (left + 244.0) / zoom - 244.0,
-                    (top + 36.0 + height * 0.5) / zoom - height * 0.5,
-                ),
-                scale: self.viewport.scale * zoom,
+                origin: (left, top + 36.0),
+                scale: self.viewport.scale,
                 opacity: frame.camera_alpha,
             };
-            panel.draw(target, view, frame)?;
+            let pivot = (left + 244.0, top + 36.0 + height * 0.5);
+            draw_morphed_panel(target, self.scratch, (pivot, zoom), |target| {
+                panel.draw(target, view, frame)
+            })?;
         }
         Ok(())
     }
@@ -340,14 +462,15 @@ impl<'a> PanelPass<'a> {
             let target = Target {
                 clip,
                 image: self.surface,
-                origin: (
-                    (left + 240.0) / zoom - 240.0,
-                    (top + pivot_y) / zoom - pivot_y,
-                ),
-                scale: self.viewport.scale * zoom,
+                origin: (left, top),
+                scale: self.viewport.scale,
                 opacity: frame.usage_alpha,
             };
-            panel.draw(target, frame, view, self.locale)?;
+            let pivot = (left + 240.0, top + pivot_y);
+            let locale = self.locale;
+            draw_morphed_panel(target, self.scratch, (pivot, zoom), |target| {
+                panel.draw(target, frame, view, locale)
+            })?;
         }
         Ok(())
     }

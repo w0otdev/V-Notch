@@ -555,11 +555,19 @@ impl Startup {
             };
             return true;
         }
-        let size = amount(600.0, COLLAPSE);
+        let (width, height, radius) = crate::motion::liquid_bounds(
+            (width, height, radius),
+            (
+                frame.expanded_width(),
+                if island { 154.0 } else { 147.0 },
+                24.0,
+            ),
+            amount(600.0, COLLAPSE),
+        );
         *frame = Frame {
-            width: mix(width, frame.expanded_width(), size),
-            height: mix(height, if island { 154.0 } else { 147.0 }, size),
-            radius: mix(radius, 24.0, amount(400.0, 350.0)),
+            width,
+            height,
+            radius,
             widget: frame.widget,
             morphing: elapsed < WRITE || now >= collapse,
             ..Default::default()

@@ -224,6 +224,7 @@ fn timer(hwnd: HWND, id: usize, period: Option<u32>) -> io::Result<()> {
 
 fn disarm_badge(badge: &mut UpdateBadge, now: f64) -> bool {
     badge.hover(false, now);
+    badge.bounce.release(now);
     std::mem::take(&mut badge.pressed)
 }
 
@@ -288,6 +289,8 @@ impl Preview {
         let Some(hit) = self.update_hit(msg, now) else {
             return Ok(None);
         };
+        let point = matches!(msg.message, WM_LBUTTONDOWN | WM_MOUSEMOVE)
+            .then(|| self.surface.page_point(&mut self.view, msg.lParam, now));
         let Some(badge) = self.view.update.as_mut() else {
             return Ok(None);
         };
@@ -295,6 +298,10 @@ impl Preview {
             WM_LBUTTONDOWN if hit => {
                 badge.pressed = !badge.installing;
                 if badge.pressed {
+                    badge.bounce.hold(now, 0.88, badge.reduced);
+                    if let Some(point) = point {
+                        badge.bounce.drag(point);
+                    }
                     // SAFETY: The main HWND owns this press until release or cancellation.
                     unsafe { SetCapture(self.hwnd) };
                 }
@@ -306,7 +313,8 @@ impl Preview {
                 self.update_host().release_update(msg, now, hit)
             }
             WM_MOUSEMOVE | WM_MOUSELEAVE => {
-                let changed = badge.hover(hit && !badge.installing, now);
+                let mut changed = badge.hover(hit && !badge.installing, now);
+                changed |= point.is_some_and(|point| badge.bounce.drag(point));
                 if hit {
                     super::WindowInput::track_window_leave(self.hwnd)?;
                     self.hover.cancel();
@@ -565,6 +573,7 @@ impl UpdateHost<'_> {
             return Ok(Some(false));
         }
         badge.pressed = false;
+        badge.bounce.release(now);
         if captured {
             // SAFETY: We still own the capture as checked above.
             unsafe { ReleaseCapture() };

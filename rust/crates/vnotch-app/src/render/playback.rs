@@ -18,12 +18,44 @@ pub(super) fn media_layer(
     time: &SYSTEMTIME,
     view: &MainView,
 ) -> crate::Result<()> {
-    let mut layer = *frame;
+    let zoom = 1.0 + frame.media_scale_delta;
+    if zoom == 1.0 {
+        return draw_media_layer(renderer, frame, time, view);
+    }
     let top = if renderer.island { 8.0 } else { 0.0 };
     let clip = super::viewport::Viewport::from_renderer(renderer).media_clip(frame, top);
-    let original = renderer.scale;
-    let (top, scale) = layer.transform_media(top, original, renderer.island);
-    renderer.scale = scale;
+    renderer
+        .scratch
+        .prepare_panel(renderer.surface.dimensions());
+    let saved_clip = renderer.active_clip.replace(clip);
+    std::mem::swap(&mut renderer.surface, &mut renderer.scratch.panel_scratch);
+    let result = draw_media_layer(renderer, frame, time, view);
+    std::mem::swap(&mut renderer.surface, &mut renderer.scratch.panel_scratch);
+    renderer.active_clip = saved_clip;
+    renderer.scratch.panel_scratch_dirty = Some(clip);
+    result?;
+    let (cx, cy) = frame.media_pivot(f64::from(WIDTH), renderer.island);
+    let pivot = (cx * renderer.scale, (top + cy) * renderer.scale);
+    super::layers::composite_scaled_over(
+        &mut renderer.surface,
+        &renderer.scratch.panel_scratch,
+        ((0.0, 0.0), clip),
+        (pivot, zoom),
+    );
+    Ok(())
+}
+
+fn draw_media_layer(
+    renderer: &mut Renderer,
+    frame: &Frame,
+    time: &SYSTEMTIME,
+    view: &MainView,
+) -> crate::Result<()> {
+    let mut layer = *frame;
+
+    let top = if renderer.island { 8.0 } else { 0.0 };
+    let clip = super::viewport::Viewport::from_renderer(renderer).media_clip(frame, top);
+    layer.content_y += layer.media_y;
     let width = media_content_width(&layer, view);
     let mut backdrop = BackdropPainter::bind(renderer);
     backdrop.media_background(
@@ -34,20 +66,16 @@ pub(super) fn media_layer(
     if layer.lyrics_blend > 0.001 {
         backdrop.lyrics_background(&layer, (top, clip, width), (&view.playback, &view.settings));
     }
-    let media = media(
+    media(
         renderer,
-        &layer,
+        (&layer, &frame.transport),
         (top, width),
         (&view.playback, view.settings.enable_blur_effects),
-    );
-    let result = media.and_then(|()| {
-        if layer.widget && layer.widget_alpha > 0.0 {
-            draw_right_column(renderer, &layer, (top, width), (time, view))?;
-        }
-        Ok(())
-    });
-    renderer.scale = original;
-    result
+    )?;
+    if layer.widget && layer.widget_alpha > 0.0 {
+        draw_right_column(renderer, &layer, (top, width), (time, view))?;
+    }
+    Ok(())
 }
 
 fn draw_right_column(
@@ -76,7 +104,7 @@ fn draw_right_column(
 
 fn media(
     renderer: &mut Renderer,
-    frame: &Frame,
+    (frame, controls): (&Frame, &crate::media::TransportPose),
     (top, content_width): (f64, f64),
     (player, blur): (&crate::media::Playback, bool),
 ) -> crate::Result<()> {
@@ -112,7 +140,7 @@ fn media(
     transport.controls(
         (start, text_y + 93.53),
         (opacity * transport_w, player.snapshot.is_playing, blur),
-        pose,
+        controls,
     );
     Ok(())
 }

@@ -168,8 +168,9 @@ mod tests {
 
     #[test]
     fn clipboard_filters_follow_apply_cancel_save_and_restart() -> Result<()> {
-        use crate::settings_editor::{Action, Editor, Entry, Section};
+        use crate::settings_editor::{Action, Editor, Section};
         use crate::tray_capture::Monitor;
+        use crate::tray_hotkey::Shortcut;
         let root = std::env::temp_dir().join(format!("VNotch-ClipSettings-{}", std::process::id()));
         let path = root.join("settings.json");
         let (writer, data) = Preferences::open_at(&path)?;
@@ -183,8 +184,19 @@ mod tests {
         editor.data.clipboard_retention_days = 60;
         editor.data.clipboard_encrypt_history_files = true;
         editor.edit(Action::Page(Section::Behavior), 0.0);
-        editor.edit(Action::Focus(Entry::ClipboardHotkey), 0.0);
-        editor.insert_text("  Ctrl+Alt+V  ");
+        for (shortcut, key) in [
+            (Shortcut::Clipboard, 0x56),
+            (Shortcut::Microphone, 0x4d),
+            (Shortcut::Collapse, 0x26),
+            (Shortcut::Expand, 0x28),
+        ] {
+            editor.edit(Action::Record(shortcut), 0.0);
+            assert!(editor.record_hotkey(
+                &mut crate::tray_hotkey::Shortcuts::default(),
+                None,
+                (3, key)
+            ));
+        }
         assert!(prior.valid());
         let commit = |editor: &mut Editor, close: bool| -> Result<()> {
             editor.save(&writer, Action::Save(close))?;
@@ -205,8 +217,14 @@ mod tests {
         editor.data.clipboard_retention_days = 1;
         editor.data.clipboard_encrypt_history_files = false;
         editor.data.clipboard_hotkey.clear();
+        editor.data.microphone_hotkey.clear();
+        editor.data.collapse_hotkey.clear();
+        editor.data.expand_hotkey.clear();
         let reverted = editor.cancel();
         assert_eq!(reverted.clipboard_hotkey, "Ctrl+Alt+V");
+        assert_eq!(reverted.microphone_hotkey, "Ctrl+Alt+M");
+        assert_eq!(reverted.collapse_hotkey, "Ctrl+Alt+Up");
+        assert_eq!(reverted.expand_hotkey, "Ctrl+Alt+Down");
         assert!(!reverted.clipboard_capture_text);
         assert_eq!(reverted.clipboard_capture_delay, 700);
         assert_eq!(reverted.clipboard_retention_days, 60);
@@ -224,6 +242,9 @@ mod tests {
         assert_eq!(restored.clipboard_retention_days, 60);
         assert!(restored.clipboard_encrypt_history_files);
         assert_eq!(restored.clipboard_hotkey, "Alt+F9");
+        assert_eq!(restored.microphone_hotkey, "Ctrl+Alt+M");
+        assert_eq!(restored.collapse_hotkey, "Ctrl+Alt+Up");
+        assert_eq!(restored.expand_hotkey, "Ctrl+Alt+Down");
         assert!(restored.clipboard_auto_delete_sensitive);
         drop(writer);
         std::fs::remove_dir_all(root)?;
@@ -481,6 +502,28 @@ mod tests {
     }
 
     #[test]
+    fn personalization_is_only_pending_for_new_profiles() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("VNotch-Personalize-{}", std::process::id()));
+        let path = root.join("settings.json");
+        let (writer, data) = Preferences::open_at(&path)?;
+        assert!(data.personalization_pending);
+        writer.save_personalization(true, false)?;
+        drop(writer);
+        let (writer, saved) = Preferences::open_at(&path)?;
+        assert!(!saved.personalization_pending);
+        assert!(saved.visible_nav_tabs.contains("AiUsage"));
+        assert!(!saved.visible_nav_tabs.contains("AudioMixer"));
+        assert!(!saved.visible_nav_tabs.contains("Timer"));
+        drop(writer);
+        std::fs::write(&path, r#"{"Language":"vi","VisibleNavTabs":"Media,Timer"}"#)?;
+        let (writer, legacy) = Preferences::open_at(&path)?;
+        assert!(!legacy.personalization_pending);
+        drop(writer);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn version_recording_updates_only_the_saved_profile_once() -> Result<()> {
         let root = std::env::temp_dir().join(format!("VNotch-Version-{}", std::process::id()));
         let path = root.join("settings.json");
@@ -506,24 +549,58 @@ mod tests {
     }
 
     #[test]
-    fn personalization_is_only_pending_for_new_profiles() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("VNotch-Personalize-{}", std::process::id()));
+    fn tray_settings_survive_cancel_and_restart_without_saving_other_edits() -> Result<()> {
+        use crate::settings_editor::{Editor, Section};
+        let root = std::env::temp_dir().join(format!("VNotch-TraySettings-{}", std::process::id()));
         let path = root.join("settings.json");
-        let (writer, data) = Preferences::open_at(&path)?;
-        assert!(data.personalization_pending);
-        writer.save_personalization(true, false)?;
+        let (writer, mut data) = Preferences::open_at(&path)?;
+        data.language = "vi".into();
+        data.interaction_sound_volume = 0.0;
+        data.auto_start = false;
+        let saved = writer.save(&data)?;
+        saved.recv_timeout(std::time::Duration::from_secs(5))??;
+        let mut editor = Editor::new(&data, Section::Appearance);
+        editor.data.language = "en".into();
+        assert!(!QuickSetting::InteractionSounds.enabled(&data));
+        for setting in [
+            QuickSetting::IdleAutoHide,
+            QuickSetting::InteractionSounds,
+            QuickSetting::ReduceMotion,
+        ] {
+            writer.save_quick_setting(setting, true)?;
+            editor.external_quick_setting(setting, true);
+            assert!(setting.enabled(&editor.data));
+        }
+        assert_eq!(editor.data.language, "en");
+        let cancelled = editor.cancel();
+        assert_eq!(cancelled.language, "vi");
+        assert!(cancelled.enable_idle_auto_hide && cancelled.reduce_motion);
+        assert!(QuickSetting::InteractionSounds.enabled(&cancelled));
         drop(writer);
-        let (writer, saved) = Preferences::open_at(&path)?;
-        assert!(!saved.personalization_pending);
-        assert!(saved.visible_nav_tabs.contains("AiUsage"));
-        assert!(!saved.visible_nav_tabs.contains("AudioMixer"));
-        assert!(!saved.visible_nav_tabs.contains("Timer"));
-        drop(writer);
-        std::fs::write(&path, r#"{"Language":"vi","VisibleNavTabs":"Media,Timer"}"#)?;
-        let (writer, legacy) = Preferences::open_at(&path)?;
-        assert!(!legacy.personalization_pending);
+        let (writer, restored) = Preferences::open_at(&path)?;
+        assert_eq!(restored.language, "vi");
+        assert!(restored.enable_idle_auto_hide && restored.reduce_motion);
+        assert!(QuickSetting::InteractionSounds.enabled(&restored));
+        let gain = NotchSettings::FALLBACK_SOUND_VOLUME;
+        assert!((restored.interaction_sound_volume - gain).abs() < f64::EPSILON);
+        assert!((cancelled.interaction_sound_volume - gain).abs() < f64::EPSILON);
         drop(writer);
         std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn quick_settings_keep_custom_volume_and_accept_older_profiles() -> Result<()> {
+        let mut data: NotchSettings = serde_json::from_str(r#"{"InteractionSoundVolume":0.23}"#)?;
+        assert!(!data.reduce_motion);
+        let original = data.clone_clean();
+        QuickSetting::ReduceMotion.apply(&mut data, true);
+        assert!(!data.value_equals(&original));
+        QuickSetting::InteractionSounds.apply(&mut data, false);
+        assert!(!QuickSetting::InteractionSounds.enabled(&data));
+        QuickSetting::InteractionSounds.apply(&mut data, true);
+        assert!(QuickSetting::InteractionSounds.enabled(&data));
+        assert!((data.interaction_sound_volume - 0.23).abs() < f64::EPSILON);
         Ok(())
     }
 
@@ -912,6 +989,38 @@ fn transfer_settings(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuickSetting {
+    IdleAutoHide,
+    InteractionSounds,
+    ReduceMotion,
+}
+
+impl QuickSetting {
+    pub fn enabled(self, data: &NotchSettings) -> bool {
+        match self {
+            Self::IdleAutoHide => data.enable_idle_auto_hide,
+            Self::InteractionSounds => {
+                data.enable_interaction_sounds && data.interaction_sound_volume > 0.0
+            }
+            Self::ReduceMotion => data.reduce_motion,
+        }
+    }
+
+    pub fn apply(self, data: &mut NotchSettings, enabled: bool) {
+        match self {
+            Self::IdleAutoHide => data.enable_idle_auto_hide = enabled,
+            Self::InteractionSounds => {
+                data.enable_interaction_sounds = enabled;
+                if enabled && data.interaction_sound_volume <= 0.0 {
+                    data.interaction_sound_volume = NotchSettings::FALLBACK_SOUND_VOLUME;
+                }
+            }
+            Self::ReduceMotion => data.reduce_motion = enabled,
+        }
+    }
+}
+
 pub enum ChromeOrder {
     Tabs(String),
     Controls(String),
@@ -977,6 +1086,7 @@ enum Change {
     Languages(TranslationLanguages),
     Placement(Option<crate::devices::Placement>),
     Invisible(bool),
+    Quick(QuickSetting, bool),
 }
 
 impl Change {
@@ -992,6 +1102,7 @@ impl Change {
                 crate::devices::Placement::apply(position.as_ref(), &mut data);
             }
             Self::Invisible(enabled) => data.invisible_mode = enabled,
+            Self::Quick(setting, enabled) => setting.apply(&mut data, enabled),
             Self::Inspector(position, close) => apply_inspector(&mut data, position, close),
         }
         store.save(&data, false, &context())?;
@@ -1559,6 +1670,10 @@ impl Preferences {
 
     pub fn save_invisible(&self, enabled: bool) -> Result<()> {
         self.change(Change::Invisible(enabled))
+    }
+
+    pub fn save_quick_setting(&self, setting: QuickSetting, enabled: bool) -> Result<()> {
+        self.change(Change::Quick(setting, enabled))
     }
 
     pub fn save_order(&self, order: ChromeOrder) {

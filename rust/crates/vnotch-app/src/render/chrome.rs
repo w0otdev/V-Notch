@@ -191,7 +191,13 @@ impl<'a> ChromePainter<'a> {
 
     pub(super) fn status(&mut self, frame: &Frame, top: f64, right: f64) -> crate::Result<()> {
         if let Some(pose) = frame.update {
-            self.draw_update((right - frame.width + pose.x, top + pose.y), pose)?;
+            self.draw_update(
+                (
+                    right - frame.width + pose.x + pose.offset.0,
+                    top + pose.y + pose.offset.1,
+                ),
+                pose,
+            )?;
         }
         if !frame.widget || frame.page == NotchView::Secondary {
             return Ok(());
@@ -203,8 +209,8 @@ impl<'a> ChromePainter<'a> {
                 continue;
             };
             let mut center = (
-                right - offset + dx + frame.controls.dx[id],
-                top + 14.0 + y + dy,
+                right - offset + dx + frame.controls.dx[id] + frame.controls.pull[id].0,
+                top + 14.0 + y + dy + frame.controls.pull[id].1,
             );
             center.0 += f64::from(id == 1) * frame.battery.extra() / 2.0;
             let scale = (1.0 + frame.controls.scale_delta[id]) * (1.0 + frame.controls.press[id]);
@@ -244,7 +250,8 @@ impl<'a> ChromePainter<'a> {
             scale: self.viewport.scale,
             clip,
         };
-        crate::canvas::Canvas { target, font }.icon(
+        crate::canvas::Canvas { target, font }.morph_icon(
+            1.0,
             (icons, index),
             (0.0, 0.0),
             (scale, 0.0, crate::canvas::WHITE),
@@ -382,7 +389,10 @@ impl<'a> ChromePainter<'a> {
         };
         self.tile_painter().tile(
             Tile::icon(6).transform(scale, angle),
-            (x, top + if usage { 15.0 } else { 14.0 } + frame.settings_y),
+            (
+                x + frame.controls.pull[4].0,
+                top + if usage { 15.0 } else { 14.0 } + frame.settings_y + frame.controls.pull[4].1,
+            ),
             frame.settings_alpha * FULL_BRIGHT_ICON * page_alpha,
         );
     }

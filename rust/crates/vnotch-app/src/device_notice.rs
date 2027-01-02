@@ -379,7 +379,9 @@ impl Notice {
 
     fn apply_exit(frame: &mut Frame, (compact, target): (f64, f64), exit: f64) {
         let shrink = exponential(progress(exit, 400.0), 6.0);
-        frame.width = target + (compact - target) * shrink;
+        let bounds = |width| (width, frame.height, frame.radius);
+        (frame.width, _, frame.radius) =
+            crate::motion::liquid_bounds(bounds(target), bounds(compact), shrink);
         let fade = progress(exit, 250.0).powi(2);
         if exit < 250.0 {
             frame.device = Some(Pose {
@@ -412,7 +414,13 @@ impl Notice {
             let rest_x = if hovered { 1.08 } else { 1.0 };
             let pose = self.enter(age, rest_x);
             let grow = self.spring.ease_out(progress(age, duration));
-            frame.width = (self.from + (target - self.from) * grow) * pose.sx;
+            let (width, _, radius) = crate::motion::liquid_bounds(
+                (self.from, frame.height, frame.radius),
+                (target, frame.height, frame.radius),
+                grow,
+            );
+            frame.width = (width + (target - self.from) * (grow - grow.clamp(0.0, 1.0))) * pose.sx;
+            frame.radius = radius * pose.sy;
             frame.height *= pose.sy;
             frame.device = Some(pose);
             frame.idle_alpha = 0.0;

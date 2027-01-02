@@ -49,7 +49,7 @@ fn scale_duration(base_ms: f64, strength: f64) -> f64 {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct UsagePose {
     pub hover: [f64; 4],
-    pub scale: [f64; 4],
+    pub buttons: [crate::motion::ButtonTransform; 4],
     pub refresh_angle: f64,
     pub busy_dim: f64,
     busy_slot: Option<usize>,
@@ -69,7 +69,7 @@ impl Default for UsagePose {
     fn default() -> Self {
         Self {
             hover: [0.0; 4],
-            scale: [1.0; 4],
+            buttons: Default::default(),
             refresh_angle: 0.0,
             busy_dim: 1.0,
             busy_slot: None,
@@ -385,8 +385,30 @@ impl UsageMotion {
         changed
     }
 
+    pub fn hold(&mut self, slot: usize, point: (f64, f64), now: f64, reduced: bool) {
+        if self.busy_slot != Some(slot)
+            && let Some(bounce) = self.press.get_mut(slot)
+        {
+            bounce.hold(now, 0.88, reduced);
+            bounce.drag(point);
+        }
+    }
+
+    pub fn drag(&mut self, slot: usize, point: (f64, f64)) -> bool {
+        self.press
+            .get_mut(slot)
+            .is_some_and(|button| button.drag(point))
+    }
+
+    pub fn release(&mut self, slot: usize, now: f64) {
+        if let Some(button) = self.press.get_mut(slot) {
+            button.release(now);
+        }
+    }
+
     pub fn press(&mut self, slot: usize, now: f64, reduced: bool) {
         if self.busy_slot == Some(slot) {
+            self.release(slot, now);
             return;
         }
         if let Some(bounce) = self.press.get_mut(slot) {
@@ -401,7 +423,7 @@ impl UsageMotion {
         self.compact_reveal_at = None;
         self.clear_compact_custom();
         for fade in &mut self.hover {
-            if fade.animating(now) {
+            if fade.animating(now) || fade.spring(now) != 0.0 {
                 let hovered = fade.value(f64::INFINITY) > 0.0;
                 fade.reset();
                 fade.set(hovered, (now, true));
@@ -590,7 +612,10 @@ impl UsageMotion {
             .and_then(|s| (now - s < 400.0).then_some((now - s).max(0.0)));
         UsagePose {
             hover: std::array::from_fn(|i| self.hover[i].value(now)),
-            scale: std::array::from_fn(|i| self.press[i].scale(now, 1.0)),
+            buttons: std::array::from_fn(|i| crate::motion::ButtonTransform {
+                scale: self.press[i].scale(now, 1.0 + 0.04 * self.hover[i].spring(now)),
+                offset: self.press[i].offset(now),
+            }),
             refresh_angle,
             busy_dim: if self.busy_slot.is_some() { 0.45 } else { 1.0 },
             busy_slot: self.busy_slot,
@@ -682,12 +707,8 @@ struct Pane {
 
 impl Pane {
     fn header_button(self, (x, y): (f64, f64), scale: f64) -> crate::canvas::Rect {
-        [
-            x + (self.width - 28.0) * scale,
-            y,
-            28.0 * scale,
-            28.0 * scale,
-        ]
+        let (sx, sy) = crate::motion::liquid_axes(scale);
+        [x + (self.width - 28.0) * sx, y, 28.0 * sx, 28.0 * sy]
     }
 }
 
@@ -1420,12 +1441,23 @@ fn provider_button_slot(provider_index: u32, is_cta: bool) -> usize {
 }
 
 struct ButtonList<'a> {
+    frame: &'a Frame,
     rects: &'a mut Vec<(crate::canvas::Rect, Action)>,
     slots: &'a mut Vec<usize>,
 }
 
 impl ButtonList<'_> {
     fn push(&mut self, rect: crate::canvas::Rect, action: Action, slot: usize) {
+        let frame = self.frame;
+        let (sx, sy) = crate::motion::liquid_axes(1.0 + frame.usage_scale_delta);
+        let pivot_y = 2.0 + (frame.height - 10.0) * 0.5;
+        let [x, y, width, height] = rect;
+        let rect = [
+            240.0 + frame.usage_x + (x - 240.0) * sx,
+            pivot_y + (y - pivot_y) * sy,
+            width * sx,
+            height * sy,
+        ];
         self.rects.push((rect, action));
         self.slots.push(slot);
     }
@@ -1474,13 +1506,13 @@ fn draw_pane_empty(
         (
             item.pane.width,
             frame.usage.hover[slot],
-            frame.usage.scale[slot],
+            frame.usage.buttons[slot],
             cta_pulse,
             if busy { frame.usage.busy_dim } else { 1.0 },
         ),
     )?;
     buttons.push(
-        [item.pos.0, item.pos.1 + button_y, width, 30.0],
+        frame.usage.buttons[slot].rect([item.pos.0, item.pos.1 + button_y, width, 30.0]),
         action,
         slot,
     );
@@ -1543,7 +1575,8 @@ fn draw_pane(
     let shown = effective_state(index, state, item.bridge);
     let action = provider_action(index, state, item.bridge);
     let slot = provider_button_slot(index, false);
-    buttons.push(item.pane.header_button(item.pos, item.scale), action, slot);
+    let header = item.pane.header_button(item.pos, item.scale);
+    buttons.push(frame.usage.buttons[slot].rect(header), action, slot);
     canvas.target.opacity = frame.usage_alpha * ease(70.0 + item.delay, 280.0);
     UsageView::header(
         canvas,
@@ -1551,7 +1584,7 @@ fn draw_pane(
         (index, item.name),
         item.scale,
         data,
-        item.pane.width,
+        item.pane,
         visible_plan(data, shown, item.usage),
         (action, &frame.usage, slot),
     )?;
@@ -1708,6 +1741,7 @@ impl UsageView {
         self.buttons.clear();
         self.button_slots.clear();
         let mut buttons = ButtonList {
+            frame,
             rects: &mut self.buttons,
             slots: &mut self.button_slots,
         };
@@ -1720,9 +1754,19 @@ impl UsageView {
                 (0.0, 1.0, frame.usage_alpha, strength),
                 ease,
                 data.notch_style.eq_ignore_ascii_case("liquidglass"),
-                (432.0, frame.usage.hover[0], frame.usage.scale[0], 1.0, 1.0),
+                (
+                    432.0,
+                    frame.usage.hover[0],
+                    frame.usage.buttons[0],
+                    1.0,
+                    1.0,
+                ),
             )?;
-            buttons.push([24.0, 28.0 + button_y, width, 30.0], Action::Settings, 0);
+            buttons.push(
+                frame.usage.buttons[0].rect([24.0, 28.0 + button_y, width, 30.0]),
+                Action::Settings,
+                0,
+            );
             return Ok(());
         }
         let both = data.ai_usage_show_codex && data.ai_usage_show_claude;
@@ -1769,7 +1813,8 @@ impl UsageView {
             let shift = (8.0 + 12.0 * strength) * p * direction;
             let y = 28.0 + (10.0 + 10.0 * strength) * p;
             let scale = 1.0 - 0.04 * strength * p;
-            let x = pane.left + shift + pane.width / 2.0 * (1.0 - scale);
+            let x =
+                pane.left + shift + pane.width / 2.0 * (1.0 - crate::motion::liquid_axes(scale).0);
             canvas.target.origin = (origin.0 + x, origin.1 + y);
             let item = PaneDraw {
                 pane,
@@ -1931,43 +1976,47 @@ impl UsageView {
         (index, name): (u32, &str),
         scale: f64,
         data: &NotchSettings,
-        width: f64,
+        pane: Pane,
         plan: Option<&str>,
         (action, pose, slot): (Action, &UsagePose, usize),
     ) -> Result<()> {
         if canvas.target.opacity > 0.0 {
+            let width = pane.width;
+            let (sx, sy) = crate::motion::liquid_axes(scale);
             let left = if data.ai_usage_show_logos {
-                canvas.icon(
+                canvas.morph_icon(
+                    1.0,
                     (icons, index),
-                    (8.0 * scale, 14.0 * scale),
+                    (8.0 * sx, 14.0 * sy),
                     (scale, 0.0, WHITE),
                 );
-                24.0 * scale
+                24.0 * sx
             } else {
                 0.0
             };
             let size = if data.ai_usage_compact { 12.0 } else { 14.0 };
-            canvas.left(name, (left, 13.5 * scale, 145.0), (size, WHITE))?;
+            canvas.left(name, (left, 13.5 * sy, 145.0), (size, WHITE))?;
             if let Some(plan) = plan.filter(|s| !s.trim().is_empty()) {
                 let start = left + canvas.font.label(name, size)?.advance / canvas.target.scale;
                 let limit = (width - start - 28.0).clamp(0.0, 84.0);
                 canvas.left(
                     &format!(" · {}", plan_name(plan)),
-                    (start, 13.5 * scale, limit),
+                    (start, 13.5 * sy, limit),
                     (11.0, [180; 3]),
                 )?;
             }
             let hover = pose.hover[slot];
-            let press = pose.scale[slot];
-            let center = ((width - 14.0) * scale, 14.0 * scale);
+            let button = pose.buttons[slot];
+            let header = pane.header_button((0.0, 0.0), scale);
+            let center = button.point((header[0] + header[2] * 0.5, header[3] * 0.5));
             let saved_all = canvas.target.opacity;
             let busy = pose.busy(slot, action);
             let dim = if busy { pose.busy_dim } else { 1.0 };
             if hover > 0.01 {
                 canvas.target.opacity = saved_all * hover * dim;
                 canvas.control_fill(
-                    [(width - 28.0) * scale, 0.0, 28.0 * scale, 28.0 * scale],
-                    8.0 * scale,
+                    button.rect(header),
+                    button.radius(crate::motion::ButtonTransform::scaled(scale).radius(8.0)),
                     (
                         [30; 3],
                         data.notch_style.eq_ignore_ascii_case("liquidglass"),
@@ -1975,9 +2024,9 @@ impl UsageView {
                 );
             }
             canvas.target.opacity = saved_all * dim;
-            let icon_scale = scale * (1.0 + 0.08 * hover) * press;
+            let icon_scale = scale * button.scale;
             if action == Action::Settings {
-                canvas.icon((icons, 2), center, (icon_scale, 0.0, WHITE));
+                canvas.morph_icon(1.0, (icons, 2), center, (icon_scale, 0.0, WHITE));
             } else {
                 let angle = if busy && data.ai_usage_motion_intensity > 0 {
                     pose.refresh_angle
@@ -1996,7 +2045,13 @@ impl UsageView {
         (delay, scale, alpha, strength): (f64, f64, f64, f64),
         ease: impl Fn(f64, f64) -> f64,
         glass: bool,
-        (pane_width, hover, press, cta_pulse, dim): (f64, f64, f64, f64, f64),
+        (pane_width, hover, button, cta_pulse, dim): (
+            f64,
+            f64,
+            crate::motion::ButtonTransform,
+            f64,
+            f64,
+        ),
     ) -> Result<(f64, f64)> {
         let section = |i: f64| 70.0 + delay + 55.0 * i;
         let row_y =
@@ -2014,17 +2069,18 @@ impl UsageView {
             .clamp(44.0, pane_width);
         let button_y = row_y(2.0, 69.0);
         if canvas.target.opacity > 0.0 {
-            let w = width * press;
-            let h = 30.0 * press;
-            let bx = (width - w) * 0.5;
-            let by = button_y + (30.0 - h) * 0.5;
+            let rect = button.rect([0.0, button_y, width, 30.0]);
             let bg = blend_rgb([30; 3], [46; 3], hover);
-            canvas.control_fill([bx, by, w, h], 8.0 * press, (bg, glass));
+            canvas.control_fill(rect, button.radius(8.0), (bg, glass));
             let saved = canvas.target.opacity;
             canvas.target.opacity = saved * cta_pulse;
             canvas.left(
                 settings,
-                (10.0, button_y + 13.5, width - 19.9),
+                (
+                    10.0 + button.offset.0,
+                    button_y + 13.5 + button.offset.1,
+                    width - 19.9,
+                ),
                 (11.0, WHITE),
             )?;
             canvas.target.opacity = saved;
@@ -3207,8 +3263,12 @@ mod tests {
         assert!(motion.hover(Some(0), 0.0, false));
         assert!(motion.animating(75.0));
         assert!(motion.pose(75.0).hover[0] > 0.5);
-        motion.press(0, 100.0, false);
-        assert!(motion.pose(180.0).scale[0] < 0.92);
+        motion.hold(0, (0.0, 0.0), 80.0, false);
+        assert!(motion.drag(0, (25.0, 0.0)));
+        assert!(motion.pose(160.0).buttons[0].offset.0 > 0.0);
+        motion.press(0, 180.0, false);
+        assert!(motion.pose(180.0).buttons[0].scale < 0.92);
+        assert_eq!(motion.pose(400.0).buttons[0].offset, (0.0, 0.0));
         assert!(motion.set_busy(true, (200.0, false)));
         assert!((motion.pose(400.0).refresh_angle - 90.0).abs() < 1e-6);
         assert!(motion.set_busy(false, (450.0, false)));
@@ -3641,6 +3701,7 @@ mod tests {
         assert!((mid_header[0] - settled_header[0]).abs() > 0.5);
         assert!((mid_header[1] - settled_header[1]).abs() > 0.5);
         assert!(mid_header[2] < settled_header[2]);
+        assert!(mid_header[2] > mid_header[3]);
         assert!((mid_cta[0] - settled_cta[0]).abs() > 0.5);
         assert!((mid_cta[1] - settled_cta[1]).abs() > 0.5);
         Ok(())

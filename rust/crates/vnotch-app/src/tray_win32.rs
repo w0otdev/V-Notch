@@ -1770,7 +1770,6 @@ struct PendingCardDrag {
 pub(super) struct Session {
     pub(super) active: bool,
     pub(super) history_settings: HistorySettings,
-    pub(super) shortcut: crate::tray_hotkey::Registration,
     keyboard: TrayKeyboard,
     history: Option<History>,
     icons: Option<crate::tray_image::IconWorker>,
@@ -2248,8 +2247,6 @@ impl Session {
     }
 
     pub(super) fn configure(&mut self, hwnd: HWND, data: &super::NotchSettings, probe: bool) {
-        self.shortcut
-            .configure((!probe).then_some(hwnd as i64), &data.clipboard_hotkey);
         self.monitor.configure(data);
         if probe {
             self.stop_listening();
@@ -2618,16 +2615,8 @@ impl Preview {
         Ok(result)
     }
 
-    pub(super) fn clipboard_shortcut(
-        &mut self,
-        msg: &MSG,
-        now: f64,
-        ms: i64,
-    ) -> crate::Result<bool> {
-        if self.panels.notch.in_spotlight()
-            || !self.clipboard.shortcut.matches(msg.wParam, msg.lParam)
-            || !self.view.toggle_clipboard(now)
-        {
+    pub(super) fn clipboard_shortcut(&mut self, now: f64, ms: i64) -> crate::Result<bool> {
+        if self.panels.notch.in_spotlight() || !self.view.toggle_clipboard(now) {
             return Ok(false);
         }
         self.hover.cancel();
@@ -2832,6 +2821,11 @@ impl TraySession<'_> {
     pub(super) fn sync_tray(&mut self, now: f64) -> crate::Result<()> {
         let active = self.view.target() == NotchView::Secondary;
         self.view.tray.set_motion_mode(self.reduced_motion);
+        self.view.tray.motion.menu.liquid = self
+            .view
+            .settings
+            .notch_style
+            .eq_ignore_ascii_case("liquidglass");
         if self.clipboard.active != active {
             self.on_tray_active_changed(active, now);
         }
@@ -2943,6 +2937,7 @@ impl TraySession<'_> {
         );
         let card = matches!(hit, Hit::Card(_));
         self.dispatch_tray_press(hit, mods, now);
+        self.view.tray.motion.buttons.drag(point);
         if card && (self.double_click || alt_down()) {
             self.view.tray.selection.clear_held();
         }
@@ -3284,6 +3279,7 @@ impl TraySession<'_> {
         if msg.message == WM_MOUSEWHEEL || msg.message == WM_MOUSEHWHEEL {
             return Ok(self.tray_wheel(msg, now));
         }
+        let mut pulled = false;
         let hit = if msg.message == WM_MOUSELEAVE {
             Hit::Background
         } else {
@@ -3291,11 +3287,12 @@ impl TraySession<'_> {
             if self.tray_drag().handle_tray_drag_move(msg, point, now) {
                 return Ok(true);
             }
+            pulled = self.view.tray.motion.buttons.drag(point);
             self.surface.tray_hit(point)
         };
         let was_background = self.view.tray.motion.hover == Hit::Background;
         if !self.view.tray.set_hover(&hit, now) {
-            return Ok(false);
+            return Ok(pulled);
         }
         if was_background {
             super::WindowInput::track_window_leave(self.hwnd)?;

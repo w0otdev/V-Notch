@@ -361,6 +361,7 @@ pub(crate) fn contraction(ms: f64) -> f64 {
 
 #[derive(Clone, Copy)]
 struct Pose {
+    radius: f64,
     sx: f64,
     sy: f64,
     dx: f64,
@@ -373,6 +374,7 @@ struct Pose {
 
 impl Pose {
     const REST: Self = Self {
+        radius: 24.0,
         sx: 1.0,
         sy: 1.0,
         dx: 0.0,
@@ -385,18 +387,20 @@ impl Pose {
 
     fn new([x, y, width, height]: Rect, ms: f64) -> Self {
         let t = expansion(ms);
+        let (tx, ty) = crate::motion::liquid_progress(t);
         let [header, card, footer] = panel_layers(ms);
         let offset = |v: f64| mix(v.clamp(-INSET, INSET), 0.0, t);
         Self {
+            radius: mix((height * 0.5).min(24.0), 24.0, t),
             sx: mix(
                 (width / (SettingsView::WIDTH - 2.0 * INSET)).max(0.02),
                 1.0,
-                t,
+                tx,
             ),
             sy: mix(
                 (height / (SettingsView::HEIGHT - 2.0 * INSET)).max(0.02),
                 1.0,
-                t,
+                ty,
             ),
             dx: if x.abs() < 0.5 { 0.0 } else { offset(x) },
             dy: offset(y),
@@ -497,7 +501,6 @@ struct ExitPose {
     banner: Slide,
     win_dx: f64,
     win_dy: f64,
-    corner_radius: f64,
 }
 
 pub(super) struct Exit {
@@ -533,6 +536,7 @@ impl Exit {
     fn pose(&self) -> ExitPose {
         let ms = self.elapsed;
         let t = contraction(ms);
+        let (tx, ty) = crate::motion::liquid_progress(t);
         let [header, card, footer] =
             closing_layers([self.start.header, self.start.card, self.start.footer], ms);
         let end_scale_x = (self.notch[2] / (SettingsView::WIDTH - 2.0 * INSET)).max(0.02);
@@ -546,8 +550,9 @@ impl Exit {
         let r_t = ease_in_exp(progress(ms, CLOSE_MS), 6.0);
         ExitPose {
             shell: Pose {
-                sx: mix(self.start.sx.max(0.02), end_scale_x, t),
-                sy: mix(self.start.sy.max(0.02), end_scale_y, t),
+                radius: mix(self.start.radius, self.notch_radius.max(12.0), r_t),
+                sx: mix(self.start.sx.max(0.02), end_scale_x, tx),
+                sy: mix(self.start.sy.max(0.02), end_scale_y, ty),
                 dx: reset(self.start.dx),
                 dy: reset(self.start.dy),
                 header,
@@ -558,7 +563,6 @@ impl Exit {
             banner: Slide::exit_opacity(self.start_banner, ms - 40.0),
             win_dx: mix(0.0, end_win_x, t),
             win_dy: mix(0.0, self.notch[1] - INSET, t),
-            corner_radius: mix(24.0, self.notch_radius.max(12.0), r_t),
         }
     }
 }
@@ -654,7 +658,7 @@ impl SettingsView {
 
     #[cfg(test)]
     pub fn exit_corner_radius(&self) -> Option<f64> {
-        self.exit.as_ref().map(|exit| exit.pose().corner_radius)
+        self.exit.as_ref().map(|exit| exit.pose().shell.radius)
     }
 
     #[cfg(test)]
@@ -824,6 +828,9 @@ impl SettingsView {
         } else {
             painter.paint(&self.background, entry.elapsed);
         }
+        if entry.elapsed < EXPAND_MS {
+            painter.mask_corners(pose.radius);
+        }
     }
 
     pub(crate) fn compose_exit(&mut self) {
@@ -842,12 +849,12 @@ impl SettingsView {
         let mut painter = Painter::new(&mut exit.frame, &self.image, self.scale, pose.shell);
         if self.personalization.is_some() {
             painter.paint_personalization(&self.background, 0.0);
-            painter.mask_exit_corners(pose.corner_radius);
+            painter.mask_corners(pose.shell.radius);
             return;
         }
         painter.paint_exit(
             &self.background,
-            (pose.banner, pose.corner_radius),
+            (pose.banner, pose.shell.radius),
             exit.regions,
         );
     }
@@ -1006,10 +1013,10 @@ impl<'a> Painter<'a> {
             }
         }
         self.layer(self.src, [25.0, 30.0, 850.0, 91.0], pose.header);
-        self.mask_exit_corners(corner_radius);
+        self.mask_corners(corner_radius);
     }
 
-    fn mask_exit_corners(&mut self, radius: f64) {
+    fn mask_corners(&mut self, radius: f64) {
         let (w, h) = (
             (self.center - INSET) * 2.0 * self.pose.sx,
             (self.panel_height - 2.0 * INSET) * self.pose.sy,

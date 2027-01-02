@@ -55,7 +55,7 @@ impl<'a> TilePainter<'a> {
     fn fill_columns(&mut self, columns: std::ops::Range<u32>, tile: Tile, (cx, step): (f64, f64)) {
         self.samples.clear();
         for col in columns {
-            let x = (f64::from(col) / self.viewport.scale - cx) / tile.scale;
+            let x = (f64::from(col) / self.viewport.scale - cx) / tile.axes.0;
             self.samples
                 .push(atlas_samples(x, step, tile.width, tile.source_x));
         }
@@ -68,9 +68,10 @@ impl<'a> TilePainter<'a> {
         (opacity, shimmer): (f64, Option<f64>),
     ) {
         let (columns, scanlines) = self.tile_ranges(glyphs, tile, (cx, cy));
-        let step = 1.0 / (self.viewport.scale * tile.scale);
+        let step_x = 1.0 / (self.viewport.scale * tile.axes.0);
+        let step_y = 1.0 / (self.viewport.scale * tile.axes.1);
         let glass = self.glass;
-        self.fill_columns(columns.clone(), tile, (cx, step));
+        self.fill_columns(columns.clone(), tile, (cx, step_x));
         let samples = self.samples.as_slice();
         let mut target = Target {
             image: self.surface,
@@ -80,9 +81,9 @@ impl<'a> TilePainter<'a> {
             opacity,
         };
         if let Some(phase) = shimmer {
-            tile.paint_shimmer(&mut target, (glyphs, glass), (samples, step, phase));
+            tile.paint_shimmer(&mut target, (glyphs, glass), (samples, step_y, phase));
         } else {
-            tile.paint_aligned(&mut target, (glyphs, glass), (samples, step));
+            tile.paint_aligned(&mut target, (glyphs, glass), (samples, step_y));
         }
     }
 
@@ -92,7 +93,9 @@ impl<'a> TilePainter<'a> {
         (cx, cy): (f64, f64),
         opacity: f64,
     ) {
-        let (half_w, half_h) = (tile.width / 2.0, tile.height / 2.0);
+        let (sin, cos) = tile.angle.sin_cos();
+        let half_w = (tile.width * cos.abs() + tile.height * sin.abs()) * tile.axes.0 * 0.5;
+        let half_h = (tile.width * sin.abs() + tile.height * cos.abs()) * tile.axes.1 * 0.5;
         let clip = clip_from_ranges(
             self.viewport.columns(cx - half_w, cx + half_w),
             self.viewport.rows(cy - half_h, cy + half_h),
@@ -116,8 +119,10 @@ impl<'a> TilePainter<'a> {
     ) -> (std::ops::Range<u32>, std::ops::Range<u32>) {
         let half_w = tile.width / 2.0;
         let half_h = tile.height / 2.0;
-        let mut columns = self.viewport.columns(cx - half_w, cx + half_w);
-        let mut scanlines = self.viewport.rows(cy - half_h, cy + half_h);
+        let scaled_w = half_w * tile.axes.0;
+        let scaled_h = half_h * tile.axes.1;
+        let mut columns = self.viewport.columns(cx - scaled_w, cx + scaled_w);
+        let mut scanlines = self.viewport.rows(cy - scaled_h, cy + scaled_h);
         if let Some((min_x, max_x)) = tile.clip_x {
             let clip = self.viewport.columns(min_x, max_x);
             columns = columns.start.max(clip.start)..columns.end.min(clip.end);
@@ -126,8 +131,8 @@ impl<'a> TilePainter<'a> {
             return (columns, scanlines);
         }
         if let Some(bounds) = tile.bounds(&glyphs.glyph_bounds) {
-            let x = |u| cx + (f64::from(u) / ATLAS_SCALE - tile.source_x - half_w) * tile.scale;
-            let y = |v| cy + (f64::from(v) / ATLAS_SCALE - tile.source_y - half_h) * tile.scale;
+            let x = |u| cx + (f64::from(u) / ATLAS_SCALE - tile.source_x - half_w) * tile.axes.0;
+            let y = |v| cy + (f64::from(v) / ATLAS_SCALE - tile.source_y - half_h) * tile.axes.1;
             let ink_x = self.viewport.columns(x(bounds.left), x(bounds.right));
             let ink_y = self.viewport.rows(y(bounds.top), y(bounds.bottom));
             columns = columns.start.max(ink_x.start)..columns.end.min(ink_x.end);
@@ -182,19 +187,23 @@ impl<'a> TilePainter<'a> {
         } else {
             f64::from(playing)
         };
+        let center = |index: usize, x: f64| {
+            let (dx, dy) = pose.offsets[index];
+            (start + x + dx, y + dy)
+        };
         self.draw_skip_button(
             (8, ink, shadowed),
-            (start + 16.0, y),
+            center(0, 16.0),
             (pose.scales[0], alpha, -pose.skip[0]),
         );
         self.draw_play_pause(
-            (start + 89.5, y),
+            center(1, 89.5),
             (pose.scales[1], ink, shadowed),
             (alpha, morph),
         );
         self.draw_skip_button(
             (10, ink, shadowed),
-            (start + 163.0, y),
+            center(2, 163.0),
             (pose.scales[2], alpha, pose.skip[1]),
         );
     }
@@ -219,7 +228,7 @@ impl<'a> TilePainter<'a> {
             return;
         }
         let dir = signed_skip.signum();
-        let half = 8.0 * scale;
+        let half = 8.0 * crate::motion::liquid_axes(scale).0;
         let base = Tile::icon(icon)
             .tinted(ink)
             .with_shadow(shadowed)
@@ -275,7 +284,7 @@ impl<'a> TilePainter<'a> {
         } else {
             0.45
         };
-        let scale = 1.0 + 0.14 * icon.lift;
+        let scale = 1.0 + 0.14 * icon.lift + icon.press;
         self.tile(
             Tile::icon(nav_icon(index)).transform(scale, 0.0),
             (x, top + 14.0 + frame.nav_y - 2.5 * icon.lift),

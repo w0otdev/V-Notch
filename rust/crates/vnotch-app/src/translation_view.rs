@@ -372,6 +372,21 @@ mod tests {
     }
 
     #[test]
+    fn copy_button_springs_without_moving_neighboring_actions() {
+        let mut motion = Interaction::default();
+        motion.sync([Some(Hit::Copy), None, None, None], 0.0, false);
+        motion.advance(0.06);
+        assert!(motion.button(Hit::Copy, 0.96).scale > 1.02);
+        motion.sync([Some(Hit::Copy), None, Some(Hit::Copy), None], 0.0, false);
+        motion.advance(0.08);
+        assert!(motion.button(Hit::Copy, 0.96).scale < 1.0);
+        assert_eq!(motion.button(Hit::Manage, 0.96).scale, 1.0);
+        motion.sync([None; 4], 0.0, true);
+        assert_eq!(motion.button(Hit::Copy, 0.96).scale, 1.0);
+        assert!(!motion.running());
+    }
+
+    #[test]
     fn button_and_combobox_hover_press_durations_match_wpf_timings() {
         let same = |(a, b): (f64, f64), (c, d): (f64, f64)| {
             (a - c).abs() <= f64::EPSILON && (b - d).abs() <= f64::EPSILON
@@ -395,6 +410,34 @@ mod tests {
     }
 
     #[test]
+    fn glass_language_switch_preserves_visible_progress() {
+        let mut inter = Interaction::default();
+        inter.set_menu_glass(true);
+        inter.open_menu(Hit::Source, 0, false);
+        inter.advance(0.05);
+        let visible = inter.menu_surface(Hit::Source, true).opacity;
+        assert!(visible > 0.);
+        inter.open_menu(Hit::Target, 1, false);
+        assert_eq!(inter.menu_surface(Hit::Target, true).opacity, visible);
+    }
+
+    #[test]
+    fn liquid_dropdown_recedes_from_interrupted_opacity() {
+        let mut inter = Interaction::default();
+        inter.set_menu_glass(true);
+        inter.open_menu(Hit::Target, 1, false);
+        inter.advance(0.05);
+        let from = inter.menu_surface(Hit::Target, true).opacity;
+        assert!(from > 0. && from < 1.);
+        inter.menu.sync_side(None, false);
+        assert_eq!(inter.menu_surface(Hit::Target, false).opacity, from);
+        inter.advance(0.05);
+        assert!(inter.menu_surface(Hit::Target, false).opacity < from);
+        inter.menu.step_surface(0., true);
+        assert!(!inter.menu.running());
+    }
+
+    #[test]
     fn dropdown_spring_and_gliding_highlight_pill_animate_and_snap() {
         let mut inter = Interaction::default();
         inter.open_menu(Hit::Source, 1, false);
@@ -415,7 +458,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_selection_chip_and_uniform_expand_pose_scale_around_origin() -> Result<()> {
+    fn selection_chip_morph_keeps_pointer_aligned_with_visible_controls() -> Result<()> {
         let locale = LocaleService::new(&[]);
         let data = vnotch_core::settings::NotchSettings::default();
         let panel = Panel {
@@ -433,6 +476,12 @@ mod tests {
         let end = Pose::expand((0.4, -12., 0.5), 0.36);
         assert!((start.scale - 0.4).abs() <= 1e-6 && !mid.is_resting() && end.is_resting());
         assert!((mid.opacity - 1.0).abs() <= 1e-6 && mid.scale > 0.4);
+        let (sx, sy) = crate::motion::liquid_axes(start.scale);
+        assert!(sx > sy);
+        let point = (26. + 34. * sx + start.offset, 26. + 32. * sy);
+        let (x, y) = start.local_point(point);
+        assert_eq!(view.layout.hit(x, y), Some(Hit::Open));
+        assert!((x - 60.).abs() < 1e-6 && (y - 58.).abs() < 1e-6);
         let scaled = view.presented(Pose::expand((0.5, 0.0, 1.0), 0.0));
         assert!(scaled.pixels().all(|p| p.0[..3].iter().all(|&c| c <= p[3])));
         Ok(())
@@ -808,6 +857,7 @@ fn pill_at(y: f64) -> (NavPillSpringState, NavPillVisual) {
 }
 
 struct DropdownMotion {
+    liquid: bool,
     side: Option<Hit>,
     phase: MenuPhase,
     surface: MenuSurfaceMotionState,
@@ -822,6 +872,7 @@ impl Default for DropdownMotion {
     fn default() -> Self {
         let (pill, visual) = pill_at(0.0);
         Self {
+            liquid: false,
             side: None,
             phase: MenuPhase::Closed,
             surface: resting_menu_surface(),
@@ -836,14 +887,7 @@ impl Default for DropdownMotion {
 
 impl DropdownMotion {
     fn open(&mut self, side: Hit, row: usize, instant: bool) {
-        self.side = Some(side);
-        if instant {
-            self.surface = resting_menu_surface();
-            self.phase = MenuPhase::Open;
-        } else {
-            self.surface = opening_menu_surface();
-            self.phase = MenuPhase::Opening;
-        }
+        self.start_surface(side, instant);
         let y = layout_count(row) * MENU_ROW_HEIGHT;
         (self.pill, self.visual) = pill_at(y);
         self.pill_target = y;
@@ -876,12 +920,16 @@ impl DropdownMotion {
     }
 
     fn start_surface(&mut self, side: Hit, reduced: bool) {
+        let visible = self.side.map_or(0., |current| self.opacity_for(current));
         self.side = Some(side);
         if reduced {
             self.surface = resting_menu_surface();
             self.phase = MenuPhase::Open;
         } else {
             self.surface = opening_menu_surface();
+            if self.liquid {
+                self.surface.opacity = visible;
+            }
             self.phase = MenuPhase::Opening;
         }
     }
@@ -900,6 +948,25 @@ impl DropdownMotion {
     }
 
     fn step_surface(&mut self, dt: f64, reduced: bool) {
+        if self.liquid {
+            match self.phase {
+                MenuPhase::Opening => {
+                    if crate::menu_motion::step_liquid_open(&mut self.surface, dt, reduced) {
+                        self.phase = MenuPhase::Open;
+                    }
+                }
+                MenuPhase::Closing(elapsed, start) => {
+                    let time = elapsed + dt;
+                    if reduced || crate::menu_motion::menu_progress(time, true) <= 0. {
+                        self.clear();
+                    } else {
+                        self.phase = MenuPhase::Closing(time, start);
+                    }
+                }
+                MenuPhase::Open | MenuPhase::Closed => {}
+            }
+            return;
+        }
         match self.phase {
             MenuPhase::Opening => {
                 if reduced {
@@ -980,6 +1047,9 @@ impl DropdownMotion {
             MenuPhase::Closed => 0.0,
             MenuPhase::Opening => self.surface.opacity.clamp(0.0, 1.0),
             MenuPhase::Open => 1.0,
+            MenuPhase::Closing(elapsed, start) if self.liquid => {
+                start * crate::menu_motion::menu_progress(elapsed, true)
+            }
             MenuPhase::Closing(elapsed, start) => {
                 start * (1.0 - (elapsed / MENU_CLOSE_DURATION).clamp(0.0, 1.0)).powi(2)
             }
@@ -1028,6 +1098,8 @@ impl DropdownMotion {
 
 #[derive(Default)]
 pub struct Interaction {
+    buttons: crate::motion::ButtonSprings<Hit>,
+    pub pointer: Option<(f64, f64)>,
     hover: Channel,
     focus: Channel,
     press: Channel,
@@ -1038,6 +1110,10 @@ pub struct Interaction {
 }
 
 impl Interaction {
+    pub(crate) fn set_menu_glass(&mut self, liquid: bool) {
+        self.menu.liquid = liquid;
+    }
+
     pub fn open_menu(&mut self, side: Hit, row: usize, instant: bool) {
         self.menu.open(side, row, instant);
     }
@@ -1047,6 +1123,8 @@ impl Interaction {
     }
 
     pub fn clear_overlays(&mut self) {
+        self.buttons = Default::default();
+        self.pointer = None;
         self.hover.clear();
         self.focus.clear();
         self.press.clear();
@@ -1066,6 +1144,30 @@ impl Interaction {
         } else {
             self.advance(dt);
         }
+        let button = |hit: &Hit| {
+            matches!(
+                hit,
+                Hit::Open
+                    | Hit::Close
+                    | Hit::Source
+                    | Hit::Swap
+                    | Hit::Target
+                    | Hit::Number
+                    | Hit::Manage
+                    | Hit::Replace
+                    | Hit::Copy
+                    | Hit::Summary
+                    | Hit::Cancel
+            )
+        };
+        self.buttons.sync(
+            controls[0].filter(button).as_ref(),
+            controls[2].filter(button).as_ref(),
+            reduced,
+        );
+        if let Some(point) = self.pointer {
+            self.buttons.drag(point);
+        }
         self.hover.set_target(controls[0], hover_durations, reduced);
         self.focus.set_target(controls[1], focus_durations, reduced);
         self.press.set_target(controls[2], press_durations, reduced);
@@ -1084,6 +1186,7 @@ impl Interaction {
     }
 
     pub fn advance(&mut self, dt: f64) {
+        self.buttons.advance(dt, false);
         self.hover.step(dt);
         self.focus.step(dt);
         self.press.step(dt);
@@ -1098,7 +1201,8 @@ impl Interaction {
     }
 
     pub fn running(&self) -> bool {
-        self.hover.running()
+        self.buttons.moving()
+            || self.hover.running()
             || self.focus.running()
             || self.press.running()
             || self.chevron.running()
@@ -1128,6 +1232,10 @@ impl Interaction {
 
     pub fn focus(&self, hit: Hit) -> f64 {
         self.focus.amount(hit)
+    }
+
+    fn button(&self, hit: Hit, down: f64) -> crate::motion::ButtonTransform {
+        self.buttons.transform(&hit, down)
     }
 
     pub fn press(&self, hit: Hit) -> f64 {
@@ -1357,6 +1465,11 @@ impl Pose {
             scale: self.scale,
         }
     }
+    pub fn local_point(self, (x, y): (f64, f64)) -> (f64, f64) {
+        let (sx, sy) = crate::motion::liquid_axes(self.scale);
+        (26. + (x - 26. - self.offset) / sx, 26. + (y - 26.) / sy)
+    }
+
     pub fn is_resting(self) -> bool {
         self.opacity >= 1. && self.offset.abs() <= 1e-6 && (self.scale - 1.).abs() <= 1e-6
     }
@@ -1839,11 +1952,12 @@ impl View {
         let lut: [u8; 256] = std::array::from_fn(|n| byte(layout_count(n) * opacity));
         let origin = 26. * self.scale;
         let shift = pose.offset * self.scale;
-        let inv = 1. / pose.scale;
+        let (scale_x, scale_y) = crate::motion::liquid_axes(pose.scale);
+        let (inv_x, inv_y) = (scale_x.recip(), scale_y.recip());
         for y in 0..h {
-            let sy = origin + (f64::from(y) + 0.5 - origin) * inv - 0.5;
+            let sy = origin + (f64::from(y) + 0.5 - origin) * inv_y - 0.5;
             for x in 0..w {
-                let sx = origin + (f64::from(x) + 0.5 - origin - shift) * inv - 0.5;
+                let sx = origin + (f64::from(x) + 0.5 - origin - shift) * inv_x - 0.5;
                 output.put_pixel(x, y, Rgba(bilinear_pixel(&self.image, sx, sy, &lut)));
             }
         }
@@ -2005,12 +2119,6 @@ fn rounded_rect_sdf(px: f64, py: f64, [left, top, right, bottom]: Rect, radius: 
     } else {
         dx.max(dy) - radius
     }
-}
-
-fn scaled_rect([x, y, w, h]: Rect, scale: f64) -> Rect {
-    let sw = w * scale;
-    let sh = h * scale;
-    [x + (w - sw) * 0.5, y + (h - sh) * 0.5, sw, sh]
 }
 
 fn glass_rim_alpha(fraction: f64) -> f64 {
@@ -2291,6 +2399,7 @@ impl Paint<'_> {
         };
         let overlay = if enabled {
             (hover * (18.0 / 255.0)).max(focus * (24.0 / 255.0))
+                * (1.0 - 0.35 * self.panel.interaction.press(hit))
         } else {
             0.0
         };
@@ -2331,8 +2440,13 @@ impl Paint<'_> {
         if enabled {
             self.layout.hits.push((hit, rect));
         }
-        let scale = 1.0 - 0.04 * self.panel.interaction.press(hit);
-        let rect = scaled_rect(rect, scale);
+        let transform = if enabled {
+            self.panel.interaction.button(hit, 0.96)
+        } else {
+            crate::motion::ButtonTransform::default()
+        };
+        let scale = transform.scale;
+        let rect = transform.rect(rect);
         let [x, y, _, height] = rect;
         let icon_center = y + height * 0.5;
         let left = x + 10.0 * scale;
@@ -2974,14 +3088,15 @@ impl Paint<'_> {
         self.layout.hits.push((Hit::Close, close_rect));
         let hover = self.panel.interaction.hover(Hit::Close);
         let focus = self.panel.interaction.focus(Hit::Close);
-        let scale = 1.0 - 0.04 * self.panel.interaction.press(Hit::Close);
+        let transform = self.panel.interaction.button(Hit::Close, 0.94);
+        let scale = transform.scale;
         let overlay = (hover * (18.0 / 255.0)).max(focus * (24.0 / 255.0));
         if overlay > 0.0 {
             self.target.opacity = overlay;
-            self.fill(scaled_rect(close_rect, scale), 8.0 * scale, WHITE);
+            self.fill(transform.rect(close_rect), transform.radius(8.0), WHITE);
             self.target.opacity = 1.0;
         }
-        let (cx, cy) = (panel_width - 58., 58.);
+        let (cx, cy) = transform.point((panel_width - 58., 58.));
         let half = 5.0 * scale;
         let ink = tint(BUTTON, WHITE, focus);
         self.stroke_segments(
@@ -3000,11 +3115,11 @@ impl Paint<'_> {
         self.layout.hits.push((Hit::Open, open_rect));
         let hover = self.panel.interaction.hover(Hit::Open);
         let focus = self.panel.interaction.focus(Hit::Open);
-        let scale = 1.0 - 0.04 * self.panel.interaction.press(Hit::Open);
+        let transform = self.panel.interaction.button(Hit::Open, 0.96);
         let overlay = (hover * (18.0 / 255.0)).max(focus * (24.0 / 255.0));
         if overlay > 0.0 {
             self.target.opacity = overlay;
-            self.fill(scaled_rect(open_rect, scale), 14.0 * scale, WHITE);
+            self.fill(transform.rect(open_rect), transform.radius(14.0), WHITE);
             self.target.opacity = 1.0;
         }
         let name = locale.get("translation.translate");
@@ -3016,7 +3131,11 @@ impl Paint<'_> {
         };
         let advance = font.label(&name, 13.)?.advance / self.target.scale;
         let text_x = 44. + ((open_w - advance) * 0.5).max(0.);
-        self.clipped_text(open_rect, (&name, (text_x, 58.)), (13., BUTTON, bold))?;
+        self.clipped_text(
+            transform.rect(open_rect),
+            (&name, transform.point((text_x, 58.))),
+            (13., BUTTON, bold),
+        )?;
         self.close_button(chip_width);
         Ok(())
     }
@@ -3043,10 +3162,9 @@ impl Paint<'_> {
         result
     }
 
-    fn combo_surface(&mut self, rect: Rect, scale: f64, (hover, focus, open): (f64, f64, f64)) {
+    fn combo_surface(&mut self, rect: Rect, radius: f64, (hover, focus, open): (f64, f64, f64)) {
         let base = tint([25, 25, 28], [36, 36, 36], open.max(focus));
         let surface = tint(base, WHITE, hover * (12.0 / 255.0));
-        let radius = 12.0 * scale;
         self.fill(rect, radius, surface);
         self.lift_rounded_alpha(rect, radius);
         let rim = if self.panel.input.currencies.is_some() {
@@ -3090,35 +3208,35 @@ impl Paint<'_> {
         let hover = self.panel.interaction.hover(hit);
         let focus = self.panel.interaction.focus(hit);
         let open = self.chevron_open(hit);
-        let scale = 1.0 - 0.012 * self.panel.interaction.press(hit);
-        let box_rect = scaled_rect(rect, scale);
-        self.combo_surface(box_rect, scale, (hover, focus, open));
+        let transform = self.panel.interaction.button(hit, 0.976);
+        let scale = transform.scale;
+        let box_rect = transform.rect(rect);
+        self.combo_surface(box_rect, transform.radius(12.0), (hover, focus, open));
         self.clipped_text(
             [x + 14., 94., (field - 38.).max(0.), 44.],
-            (label, (x + 14., 116.)),
+            (label, transform.point((x + 14., 116.))),
             (12., CONTROL, true),
         )?;
         self.combo_chevron(
-            (x + field - 19., 115.5),
+            transform.point((x + field - 19., 115.5)),
             (open, scale),
             hover.max(open).max(focus),
         );
         Ok(())
     }
 
-    fn swap_backdrop(&mut self, rect: Rect, scale: f64, (hover, focus): (f64, f64)) {
+    fn swap_backdrop(&mut self, pill: Rect, radius: f64, (hover, focus): (f64, f64)) {
         let glow = (hover * (18.0 / 255.0)).max(focus * (24.0 / 255.0));
         if glow <= 0.0 {
             return;
         }
         let active = hover.max(focus);
-        let pill = scaled_rect(rect, scale);
         self.target.opacity = glow;
-        self.fill(pill, 8.0 * scale, WHITE);
+        self.fill(pill, radius, WHITE);
         self.target.opacity = 1.0;
         self.stroke_rounded_border(
             pill,
-            8.0 * scale,
+            radius,
             RimStyle {
                 color: WHITE,
                 alphas: (0.16 * active, 0.07 * active, 0.02 * active),
@@ -3132,12 +3250,13 @@ impl Paint<'_> {
         self.layout.hits.push((Hit::Swap, rect));
         let hover = self.panel.interaction.hover(Hit::Swap);
         let focus = self.panel.interaction.focus(Hit::Swap);
-        let scale = 1.0 - 0.08 * self.panel.interaction.press(Hit::Swap);
-        self.swap_backdrop(rect, scale, (hover, focus));
+        let transform = self.panel.interaction.button(Hit::Swap, 0.92);
+        let scale = transform.scale;
+        self.swap_backdrop(transform.rect(rect), transform.radius(8.0), (hover, focus));
         let (sin, cos) = self.panel.interaction.swap_angle().sin_cos();
         let pt = |u: f64, v: f64| {
             let (u, v) = (u * scale, v * scale);
-            (mid + u * cos - v * sin, 112.0 + u * sin + v * cos)
+            transform.point((mid + u * cos - v * sin, 112.0 + u * sin + v * cos))
         };
         let highlight = hover
             .max(focus)
@@ -3199,16 +3318,22 @@ impl Paint<'_> {
             .interaction
             .hover(Hit::Number)
             .max(self.panel.interaction.focus(Hit::Number));
-        let scale = 1.0 - 0.06 * self.panel.interaction.press(Hit::Number);
+        let transform = self.panel.interaction.button(Hit::Number, 0.94);
+        let scale = transform.scale;
         let ink = tint(CONTROL, BUTTON, hover);
-        self.fill(scaled_rect([44., 148., 16., 16.], scale), 4.0 * scale, ink);
+        let radius = transform.radius(4.0);
+        let bounds = transform.rect([44., 148., 16., 16.]);
+        let [x, y, w, h] = bounds;
+        self.fill(bounds, radius, ink);
         self.fill(
-            scaled_rect([46., 150., 12., 12.], scale),
-            2.0 * scale,
+            [x + 2., y + 2., w - 4., h - 4.],
+            radius - 2.,
             tint([20; 3], [32; 3], hover),
         );
         if self.panel.number_only {
-            let pt = |x: f64, y: f64| (52.0 + (x - 52.0) * scale, 156.0 + (y - 156.0) * scale);
+            let pt = |x: f64, y: f64| {
+                transform.point((52.0 + (x - 52.0) * scale, 156.0 + (y - 156.0) * scale))
+            };
             self.stroke_segments(
                 &[
                     (pt(47., 156.), pt(51., 160.)),
@@ -3541,7 +3666,7 @@ impl Paint<'_> {
         let Some((hit, index, interactive)) = active_menu(self.panel) else {
             return Ok(());
         };
-        let surface = self.panel.interaction.menu_surface(hit, interactive);
+        let mut surface = self.panel.interaction.menu_surface(hit, interactive);
         let opacity = surface.opacity.clamp(0.0, 1.0);
         if opacity <= 1e-3 && !interactive {
             return Ok(());
@@ -3555,8 +3680,19 @@ impl Paint<'_> {
         let base_x = if hit == Hit::Source { 44. } else { 72. + field };
         let base_h = layout_count(count) * MENU_ROW_HEIGHT + 6.;
         let origin = (base_x + field * 0.5, 140.);
+        let liquid = self.panel.interaction.menu.liquid;
+        if liquid {
+            surface.scale_x = 1.;
+            surface.scale_y = crate::motion::mix(44. / base_h, 1., opacity);
+            surface.y = (94. - origin.1) * (1. - opacity);
+        }
         let rect = project_menu(surface, origin, [base_x, 140., field, base_h]);
-        if opacity > 1e-3 {
+        let saved = self.target.clip;
+        if liquid {
+            crate::glass::inline_menu(&mut self.target, rect, 12.)?;
+            self.target.clip = crate::tray_view::clip_subrect(&self.target, rect);
+            self.target.opacity = opacity;
+        } else if opacity > 1e-3 {
             self.menu_frame(rect, opacity);
         } else {
             self.target.opacity = 0.0;
@@ -3572,6 +3708,7 @@ impl Paint<'_> {
             interactive,
         );
         self.target.opacity = 1.0;
+        self.target.clip = saved;
         res
     }
 }

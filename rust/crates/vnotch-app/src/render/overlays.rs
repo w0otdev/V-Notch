@@ -123,6 +123,7 @@ impl NoticePanels {
 
 pub(super) struct OverlayPass<'a> {
     panels: &'a mut NoticePanels,
+    scratch: &'a mut super::scratch::RenderScratch,
     viewport: Viewport,
     surface: &'a mut RgbaImage,
     dpi: u32,
@@ -135,6 +136,7 @@ impl<'a> OverlayPass<'a> {
         Self {
             viewport: Viewport::from_renderer(renderer),
             panels: &mut renderer.notices,
+            scratch: &mut renderer.scratch,
             surface: &mut renderer.surface,
             dpi: renderer.dpi,
             locale: &renderer.locale,
@@ -156,28 +158,38 @@ impl<'a> OverlayPass<'a> {
         if self.panels.quota.is_some() {
             return self.draw_quota(frame, top, pose);
         }
-        let Some(panel) = self.panels.notice.as_ref() else {
+        let Some(panel) = self.panels.notice.as_mut() else {
             return Ok(());
         };
         let (y, [left, clip_y, width, height]) =
             panel.placement((center, top), (frame.width, frame.height), pose);
         let clip = self.viewport.clip(left, clip_y, (width, height));
-        if let Some(panel) = self.panels.notice.as_mut() {
-            let target = Target {
-                image: self.surface,
-                origin: (center, y),
-                clip,
-                scale: self.viewport.scale,
-                opacity: 1.0,
-            };
-            panel.draw(target, pose, blur)?;
-            crate::notification_view::banner_edges(
-                self.surface,
-                self.viewport.scale,
-                clip,
-                [left, clip_y, left + width, clip_y + height],
-            );
-        }
+        let mut target = Target {
+            image: self.surface,
+            origin: (center, y),
+            clip: self.viewport.clip(
+                center - frame.width * 0.5 + pose.x,
+                top + 12.0 + pose.y,
+                (frame.width, (frame.height - 24.0).max(0.0)),
+            ),
+            scale: self.viewport.scale,
+            opacity: 1.0,
+        };
+        crate::notification_view::draw_feedback(
+            &mut target,
+            pose,
+            (panel.height - pose.shell.1) * 0.5,
+        );
+        let pivot = (center + pose.x, y + panel.height * 0.2 + pose.y);
+        super::panels::draw_morphed_panel(target, self.scratch, (pivot, pose.scale), |target| {
+            panel.draw(target, pose, blur)
+        })?;
+        crate::notification_view::banner_edges(
+            self.surface,
+            self.viewport.scale,
+            clip,
+            [left, clip_y, left + width, clip_y + height],
+        );
         Ok(())
     }
 
@@ -192,14 +204,21 @@ impl<'a> OverlayPass<'a> {
             .viewport
             .clip(center - frame.width / 2.0, top, (frame.width, frame.height));
         if let Some(panel) = self.panels.quota.as_mut() {
-            let target = Target {
+            let mut target = Target {
                 image: self.surface,
                 origin: (center, top),
                 clip,
                 scale: self.viewport.scale,
                 opacity: 1.0,
             };
-            return panel.draw(target, pose);
+            crate::notification_view::draw_feedback(&mut target, pose, 0.0);
+            let pivot = (center + pose.x, top + panel.pivot_y() + pose.y);
+            return super::panels::draw_morphed_panel(
+                target,
+                self.scratch,
+                (pivot, pose.scale),
+                |target| panel.draw(target, pose),
+            );
         }
         Ok(())
     }

@@ -16,11 +16,19 @@ pub(super) fn press_tab(host: &mut Preview, msg: &MSG, now: f64) -> bool {
     {
         host.page_input.pressed_button =
             PageButton::at(&host.view, &host.surface.renderer, &frame, point);
-        if let Some(PageButton::Notes(hit)) = host.page_input.pressed_button {
-            host.page_keyboard().press_note(hit, point, now);
-        } else if host.page_input.pressed_button.is_none() {
-            return false;
+        match host.page_input.pressed_button {
+            Some(PageButton::Notes(hit)) => host.page_keyboard().press_note(hit, point, now),
+            Some(PageButton::Camera) => host.view.camera.hold(point, now, host.reduced_motion),
+            Some(PageButton::Usage(slot, _)) => {
+                let reduced =
+                    crate::usage_view::motion_reduced(host.reduced_motion, &host.view.settings);
+                host.view.usage_motion.hold(slot, point, now, reduced);
+            }
+            Some(PageButton::Settings) => host.view.controls.hold_button(point, now),
+            None => return false,
         }
+    } else if !nav {
+        host.view.controls.hold_button(point, now);
     }
     host.hover.cancel();
     // SAFETY: The event runs on the UI thread that owns this live capture window.
@@ -44,11 +52,25 @@ fn release_page_button(host: &mut Preview, msg: &MSG, now: f64) -> Result<bool> 
     } else {
         None
     };
-    host.view.notes.field.dragging = false;
+    release_feedback(host, hit, now);
     if let Some(button) = host.page_input.release_button(hit) {
         host.activate_page_button(button, now)?;
     }
     Ok(true)
+}
+
+pub(super) fn release_feedback(host: &mut Preview, hit: Option<PageButton>, now: f64) {
+    host.view.notes.field.dragging = false;
+    let pressed = host.page_input.pressed_button;
+    match pressed {
+        Some(PageButton::Notes(button)) => host.view.notes.release_button(button, now),
+        Some(PageButton::Settings) => host.view.controls.release_button(now),
+        Some(PageButton::Camera) if pressed != hit => host.view.camera.release(now),
+        Some(PageButton::Usage(slot, _)) if pressed != hit => {
+            host.view.usage_motion.release(slot, now)
+        }
+        _ => {}
+    }
 }
 
 pub(super) fn tab_event(host: &mut Preview, msg: &MSG, now: f64) -> Result<Option<bool>> {
@@ -56,6 +78,20 @@ pub(super) fn tab_event(host: &mut Preview, msg: &MSG, now: f64) -> Result<Optio
         let point = host.surface.page_point(&mut host.view, msg.lParam, now);
         host.page_keyboard().move_note_selection(point, true, now);
         return Ok(Some(true));
+    }
+    if msg.message == WM_MOUSEMOVE
+        && let Some(button) = host.page_input.pressed_button
+    {
+        let point = host.surface.page_point(&mut host.view, msg.lParam, now);
+        let dragged = match button {
+            PageButton::Notes(hit) => host.view.notes.drag_button(hit, point),
+            PageButton::Camera => host.view.camera.drag(point),
+            PageButton::Usage(slot, _) => host.view.usage_motion.drag(slot, point),
+            PageButton::Settings => host.view.controls.drag_button(point),
+        };
+        if dragged {
+            return Ok(Some(true));
+        }
     }
     if host.page_input.should_release(msg.message) {
         return release_page_button(host, msg, now).map(Some);
@@ -87,6 +123,9 @@ fn controls_event(host: &mut Preview, msg: &MSG, now: f64) -> Result<Option<bool
         let point = host.surface.page_point(&mut host.view, msg.lParam, now);
         let was_dragging = host.view.controls.dragging();
         host.view.controls.track_menu_motion(point);
+        if !was_dragging {
+            host.view.controls.drag_button(point);
+        }
         host.view.controls.move_to(point.0, now);
         if !was_dragging && host.view.controls.dragging() {
             host.status_menus().dismiss_status_menus(now);

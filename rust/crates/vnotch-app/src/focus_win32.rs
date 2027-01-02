@@ -336,7 +336,12 @@ impl Preview {
                 self.update_host().activate_update_badge(now)?;
                 Ok(true)
             }
-            FocusItem::Control(id) => self.activate_control(id, now),
+            FocusItem::Control(id) => {
+                self.view
+                    .controls
+                    .trigger_press(id, now, self.reduced_motion);
+                self.activate_control(id, now)
+            }
             FocusItem::PageAction(_, slot) => self.activate_page_action(slot, time),
             FocusItem::Completion(slot) => {
                 self.view.activate_completion(slot, time)?;

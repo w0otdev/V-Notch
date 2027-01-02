@@ -20,11 +20,7 @@ impl IslandMorph {
         let ease = exponential(progress(dt, 450.0), 6.0);
         Some((
             mix(self.from, self.to, ease),
-            (
-                mix(self.from_bounds.0, self.to_bounds.0, ease),
-                mix(self.from_bounds.1, self.to_bounds.1, ease),
-                mix(self.from_bounds.2, self.to_bounds.2, ease),
-            ),
+            super::liquid_bounds(self.from_bounds, self.to_bounds, ease),
         ))
     }
 }
@@ -82,11 +78,7 @@ impl CompactResize {
             return None;
         }
         let t = exponential(progress(dt, 200.0), 6.0);
-        Some((
-            mix(self.from.0, self.to.0, t),
-            mix(self.from.1, self.to.1, t),
-            mix(self.from.2, self.to.2, t),
-        ))
+        Some(super::liquid_bounds(self.from, self.to, t))
     }
 }
 
@@ -106,7 +98,7 @@ impl MediaWidthTween {
         Some(mix(
             self.from,
             self.to,
-            exponential(progress(dt, 400.0), 6.0),
+            super::liquid_progress(exponential(progress(dt, 400.0), 6.0)).0,
         ))
     }
 }
@@ -321,8 +313,10 @@ impl ShellMotion {
             return;
         }
         if let Some(scale) = bounce.scale(now, spring) {
+            let vertical = super::liquid_axes(scale).0;
             frame.width *= scale;
-            frame.height *= scale;
+            frame.height *= vertical;
+            frame.radius *= vertical;
             frame.shell_bounce_delta = scale - 1.0;
         } else {
             self.bounce = None;

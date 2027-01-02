@@ -105,6 +105,7 @@ impl Model {
         self.fade_body_hover(now);
         let dur = if self.reduced { 0. } else { 160. };
         self.header_hover.set(0., now, dur);
+        self.header_button.set(false, false, (now, self.reduced));
     }
 
     pub(super) fn track_header_hover(
@@ -124,6 +125,7 @@ impl Model {
         } else {
             160.
         };
+        self.header_button.set(on_toggle, false, (now, reduced));
         self.header_hover
             .set(if on_toggle { 1. } else { 0. }, now, dur);
         Ok(())
@@ -175,6 +177,8 @@ impl Model {
         self.menu_back_press.snap(0.);
         self.header_hover.snap(0.);
         self.header_press.snap(0.);
+        self.header_button = Default::default();
+        self.back_button = Default::default();
         self.mode_morph_at = None;
         self.chat_motion.clear();
     }
@@ -186,6 +190,8 @@ impl Model {
         self.result_hover.track(None, now, reduced);
         self.menu_hover.track(None, now, reduced);
         self.menu_back_hover.set(0., now, dur);
+        self.back_button
+            .set(false, self.menu_back_press.target() > 0., (now, reduced));
         if self.ai {
             self.sync_chat_motion(now);
         }
@@ -382,6 +388,13 @@ impl PointerInput<'_> {
             .menu_back_hover
             .set(if back { 1. } else { 0. }, now, b_dur);
         let p_dur = if reduced { 0. } else { 100. };
+        let pressed = if message == WM_LBUTTONDOWN {
+            back
+        } else {
+            message != WM_LBUTTONUP && self.model.menu_back_press.target() > 0.
+        };
+        self.model.back_button.set(back, pressed, (now, reduced));
+        self.model.back_button.drag((x, y));
         if message == WM_LBUTTONDOWN && back {
             self.model.menu_back_press.set(1., now, p_dur);
             // SAFETY: Capture tracks release of the quick-actions back button.
@@ -528,6 +541,7 @@ impl PointerInput<'_> {
             self.pointer.clear_active();
             self.model.chat_press = None;
             self.model.menu_back_press.set(0., now, dur);
+            self.model.back_button.set(false, false, (now, reduced));
             self.model.header_press.set(0., now, dur);
             if let Some(menu) = &mut self.model.provider_menu {
                 menu.set_pressed(None, now, reduced);
@@ -702,9 +716,22 @@ impl SpotlightMouse<'_> {
         if pointer.message == WM_MOUSEMOVE {
             let before = self.input.model.hover_snapshot();
             self.dispatch_mouse(&pointer, (x, y), now)?;
-            return Ok(
-                self.input.pointer.drag.is_some() || self.input.model.hover_snapshot() != before
-            );
+            return Ok(self.input.pointer.drag.is_some()
+                || self.input.model.chat_press.is_some()
+                || self.input.model.menu_back_press.target() > 0.
+                || self
+                    .input
+                    .model
+                    .context_menu
+                    .as_ref()
+                    .is_some_and(|m| m.pressed.is_some())
+                || self
+                    .input
+                    .model
+                    .provider_menu
+                    .as_ref()
+                    .is_some_and(|m| m.pressed.is_some())
+                || self.input.model.hover_snapshot() != before);
         }
         self.dispatch_mouse(&pointer, (x, y), now)?;
         Ok(true)

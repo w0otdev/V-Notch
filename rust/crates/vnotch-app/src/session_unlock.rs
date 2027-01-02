@@ -290,11 +290,19 @@ fn media_slot(frame: &Frame, top: f64, island: bool) -> Option<Slot> {
         return None;
     }
     let left = (f64::from(WIDTH) - frame.expanded_width()) * 0.5 + frame.media_x;
-    let y = top + frame.content_y + if island { 3.5 } else { 0.0 };
-    let half = 51.0 * frame.cover_scale;
+    let y = top + frame.content_y + frame.media_y + if island { 3.5 } else { 0.0 };
+    let button = crate::motion::ButtonTransform::scaled(frame.cover_scale);
+    let [x, y, w, h] = button.rect([left + 12.0, y + 27.5, 102.0, 102.0]);
+    let (cx, cy) = frame.media_pivot(f64::from(WIDTH), island);
+    let (sx, sy) = crate::motion::liquid_axes(1.0 + frame.media_scale_delta);
     Some(Slot {
-        rect: [left + 63.0 - half, y + 78.5 - half, half * 2.0, half * 2.0],
-        radius: 14.0 * frame.cover_scale,
+        rect: [
+            cx + (x - cx) * sx,
+            top + cy + (y - top - cy) * sy,
+            w * sx,
+            h * sy,
+        ],
+        radius: button.radius(14.0) * sx.min(sy),
         alpha,
     })
 }
@@ -499,7 +507,7 @@ mod tests {
             hide_cover: false,
         });
         let slot = slot_for_frame(&frame, false).unwrap();
-        assert!((slot.rect[2] - 17.6).abs() < 1e-6);
+        assert!(slot.rect[2] > 17.6 && slot.rect[3] < 17.6);
         assert!((slot.rect[1] + slot.rect[3] * 0.5 - 15.0).abs() < 1e-6);
         assert_eq!(slot.alpha, 0.7);
         frame.music.as_mut().unwrap().cover_alpha = 0.0;

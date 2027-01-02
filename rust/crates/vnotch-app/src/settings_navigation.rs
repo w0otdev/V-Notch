@@ -1,5 +1,6 @@
 //! Sidebar motion from `SettingsWindow.Navigation.cs`, `SettingsSelectionMotion` and `SettingsNavHoverMotion`.
 use super::{Canvas, Color, INK, Rect, Result, SECTIONS, Section};
+use crate::canvas::same_rect;
 use image::GrayImage;
 use vnotch_core::foundation::math::{
     MenuNavStepInput, NavHoverSpringState, NavHoverStepInput, NavPillSpringState, NavPillVisual,
@@ -37,6 +38,24 @@ mod tests {
         }
         assert!(!motion.moving());
         assert_eq!(motion.hover_state.opacity.to_bits(), 1.0_f64.to_bits());
+    }
+
+    #[test]
+    fn dragging_a_sidebar_button_keeps_its_hit_region_and_releases_on_cancel() {
+        let mut motion = Navigation::new(Section::Appearance);
+        let section = Section::Skins;
+        let point = (80.0, 182.0);
+        let rect = slot(section);
+        motion.hover(Some(section), false);
+        assert!(motion.press(Some(rect), Some(point), false));
+        motion.advance(0.08, false);
+        assert!(motion.press(Some(rect), Some((96.0, 182.0)), false));
+        let button = motion.buttons.transform(&section, 0.94);
+        assert!(button.offset.0 > 0.0 && button.scale < 1.0);
+        assert_eq!(motion.row_at(point), Some(section));
+        motion.press(None, None, false);
+        motion.advance(0.25, false);
+        assert_eq!(motion.buttons.transform(&section, 0.94).offset, (0.0, 0.0));
     }
 
     #[test]
@@ -163,6 +182,8 @@ impl Ink {
 
 pub struct Navigation {
     pub selected: Section,
+    buttons: crate::motion::ButtonSprings<Section>,
+    pressed: Option<Section>,
     hovered: Option<Section>,
     pill: NavPillSpringState,
     visual: NavPillVisual,
@@ -180,6 +201,8 @@ impl Navigation {
         ink[selected as usize] = Ink::solid(ACTIVE);
         Self {
             selected,
+            buttons: Default::default(),
+            pressed: None,
             hovered: None,
             pill: NavPillSpringState {
                 top: y,
@@ -210,7 +233,10 @@ impl Navigation {
     }
 
     pub fn moving(&self) -> bool {
-        self.selecting || self.hovering || self.ink.iter().any(|color| color.elapsed < FADE_SECONDS)
+        self.selecting
+            || self.hovering
+            || self.buttons.moving()
+            || self.ink.iter().any(|color| color.elapsed < FADE_SECONDS)
     }
 
     pub fn hovered(&self) -> Option<Section> {
@@ -226,6 +252,22 @@ impl Navigation {
             .iter()
             .find_map(|&(section, _)| super::contains(slot(section), point).then_some(section))
             .or(self.hovered)
+    }
+
+    pub fn press(&mut self, rect: Option<Rect>, point: Option<(f64, f64)>, reduced: bool) -> bool {
+        let pressed = rect.and_then(|rect| {
+            SECTIONS
+                .iter()
+                .find_map(|&(section, _)| same_rect(slot(section), rect).then_some(section))
+        });
+        let changed = self.pressed != pressed;
+        if changed {
+            self.pressed = pressed;
+            self.buttons
+                .sync(self.hovered.as_ref(), pressed.as_ref(), reduced);
+        }
+        let dragged = point.is_some_and(|point| self.buttons.drag(point));
+        changed || dragged
     }
 
     pub fn hover(&mut self, hovered: Option<Section>, reduced: bool) -> bool {
@@ -244,6 +286,8 @@ impl Navigation {
             }
         }
         self.hovered = hovered;
+        self.buttons
+            .sync(hovered.as_ref(), self.pressed.as_ref(), reduced);
         self.retarget(reduced);
         true
     }
@@ -274,6 +318,7 @@ impl Navigation {
     }
 
     pub fn advance(&mut self, elapsed_seconds: f64, reduced_motion: bool) {
+        self.buttons.advance(elapsed_seconds, reduced_motion);
         if self.selecting {
             let (visual, settled) = step_nav_pill(
                 &mut self.pill,
@@ -323,7 +368,12 @@ impl Navigation {
     fn draw_indicators(&self, canvas: &mut Canvas<'_>, accent: Color) {
         let [y, sx, sy, hover_y, alpha, overlay] = self.pose();
         canvas.target.opacity = alpha * 24.0 / 255.0;
-        canvas.fill([29.0, TOP + hover_y, WIDTH, HEIGHT], 14.0, accent);
+        let hovered = self
+            .hovered
+            .map(|id| self.buttons.transform(&id, 0.94))
+            .unwrap_or_default();
+        let hover = hovered.rect([29.0, TOP + hover_y, WIDTH, HEIGHT]);
+        canvas.fill(hover, hovered.radius(14.0), accent);
         let active = [
             116.0 - WIDTH * sx / 2.0,
             TOP + y + HEIGHT * (1.0 - sy) / 2.0,
@@ -332,7 +382,12 @@ impl Navigation {
         ];
         canvas.target.opacity = 1.0;
         let tint = crate::canvas::tint(accent, [228, 230, 235], overlay);
-        canvas.fill(active, 14.0 * sy.min(sx), tint);
+        let selected = self.buttons.transform(&self.selected, 0.94);
+        canvas.fill(
+            selected.rect(active),
+            selected.radius(14.0 * sy.min(sx)),
+            tint,
+        );
     }
 
     pub(super) fn draw(
@@ -365,12 +420,15 @@ impl Navigation {
             let max_w = if show_badge { 86.0 } else { NAV_LABEL_MAX_W };
             canvas.target.opacity =
                 fade * f64::from(opacity) / 255.0 * if searching { 0.35 } else { 1.0 };
-            canvas.icon(
+            let button = self.buttons.transform(&section, 0.94);
+            canvas.morph_icon(
+                1.0,
                 (icons, section as u32),
-                (48.0, center),
-                (1.0, 0.0, [r, g, b]),
+                button.point((48.0, center)),
+                (button.scale, 0.0, [r, g, b]),
             );
-            draw_nav_label(canvas, &locale.get(key), (65.0, center, max_w), [r, g, b])?;
+            let (x, y) = button.point((65.0, center));
+            draw_nav_label(canvas, &locale.get(key), (x, y, max_w), [r, g, b])?;
             if show_badge && let Some((alpha, scale)) = badge {
                 draw_new_badge(canvas, locale, (197.0, center), (fade * alpha, scale))?;
             }

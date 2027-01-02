@@ -30,7 +30,7 @@ fn rasterize_notes_glyph(
     height: u32,
 ) -> crate::Result<()> {
     let mut font = Font::new(384)?;
-    let symbol = font.label(crate::notes_view::SYMBOL, 14.0)?;
+    let symbol = font.label(crate::notes_view::SYMBOL, crate::notes_view::SYMBOL_SIZE)?;
     let w = u32::try_from(symbol.width)?;
     let h = u32::try_from(
         symbol
@@ -164,7 +164,7 @@ pub(super) struct Tile {
     pub(super) source_y: f64,
     pub(super) width: f64,
     pub(super) height: f64,
-    pub(super) scale: f64,
+    pub(super) axes: (f64, f64),
     pub(super) angle: f64,
     pub(super) shadowed: bool,
     pub(super) clip_x: Option<(f64, f64)>,
@@ -178,8 +178,9 @@ impl Tile {
     )]
     pub(super) fn paint_rotated(self, target: &mut Target<'_>, glyphs: &MainAtlas, glass: bool) {
         let (cx, cy) = target.origin;
-        let (size, trig) = (self.scale, self.angle.sin_cos());
-        let step = 1.0 / (target.scale * size);
+        let (sx, sy) = self.axes;
+        let trig = self.angle.sin_cos();
+        let step = (1.0 / (target.scale * sx), 1.0 / (target.scale * sy));
         let limits = (
             (((self.source_x + self.width) * ATLAS_SCALE) as u32)
                 .min(glyphs.atlas.width())
@@ -189,9 +190,9 @@ impl Tile {
                 .saturating_sub(1),
         );
         for row in target.clip.top..target.clip.bottom {
-            let y = (f64::from(row) / target.scale - cy) / size;
+            let y = (f64::from(row) / target.scale - cy) / sy;
             for col in target.clip.left..target.clip.right {
-                let x = (f64::from(col) / target.scale - cx) / size;
+                let x = (f64::from(col) / target.scale - cx) / sx;
                 let sum = Tile::rotated_tile_sum((glyphs, self), (x, y, step), trig, limits);
                 if sum > 0.0 {
                     let coverage = sum * target.opacity / (16.0 * 255.0);
@@ -214,7 +215,7 @@ impl Tile {
         let atlas = glyphs.atlas.as_raw();
         let use_alpha = (glass || self.shadowed) && self.source_y == 0.0;
         for row in target.clip.top..target.clip.bottom {
-            let y = (f64::from(row) / target.scale - cy) / self.scale;
+            let y = (f64::from(row) / target.scale - cy) / self.axes.1;
             let rows = atlas_samples(y, step, self.height, self.source_y).map(|r| r * stride);
             for (col, offsets) in columns.clone().zip(samples) {
                 let sum = atlas_sum(atlas, rows, offsets);
@@ -269,7 +270,7 @@ impl Tile {
     )]
     fn rotated_tile_sum(
         (glyphs, tile): (&MainAtlas, Tile),
-        (x, y, step): (f64, f64, f64),
+        (x, y, step): (f64, f64, (f64, f64)),
         (sin, cos): (f64, f64),
         (max_x, max_y): (u32, u32),
     ) -> f64 {
@@ -277,7 +278,7 @@ impl Tile {
         let mut sum = 0.0;
         for sy in [0.125, 0.375, 0.625, 0.875] {
             for sx in [0.125, 0.375, 0.625, 0.875] {
-                let (dx, dy) = (x + sx * step, y + sy * step);
+                let (dx, dy) = (x + sx * step.0, y + sy * step.1);
                 let (u, v) = (cos * dx + sin * dy + half_w, cos * dy - sin * dx + half_h);
                 if (0.0..tile.width).contains(&u) && (0.0..tile.height).contains(&v) {
                     let ax = (((tile.source_x + u) * ATLAS_SCALE) as u32).min(max_x);
@@ -315,7 +316,7 @@ impl Tile {
 
     pub(super) fn transform(self, scale: f64, angle: f64) -> Self {
         Self {
-            scale,
+            axes: crate::motion::liquid_axes(scale),
             angle,
             ..self
         }
@@ -386,7 +387,7 @@ impl Tile {
             source_y: 64.0,
             width: 42.0,
             height: 24.0,
-            scale,
+            axes: crate::motion::liquid_axes(scale),
             angle: 0.0,
             shadowed: false,
             clip_x: None,
@@ -401,7 +402,7 @@ impl Tile {
             source_y: 88.0 + f64::from(index / 16) * 20.0,
             width: 24.0,
             height: 20.0,
-            scale,
+            axes: crate::motion::liquid_axes(scale),
             angle: 0.0,
             shadowed: false,
             clip_x: None,
@@ -415,7 +416,7 @@ impl Tile {
             source_y: 0.0,
             width: ICON,
             height: ICON,
-            scale: 1.0,
+            axes: (1.0, 1.0),
             angle: 0.0,
             shadowed: false,
             clip_x: None,
@@ -429,7 +430,7 @@ impl Tile {
             source_y: ICON,
             width: LABEL,
             height: 28.0,
-            scale: 1.0,
+            axes: (1.0, 1.0),
             angle: 0.0,
             shadowed: false,
             clip_x: None,

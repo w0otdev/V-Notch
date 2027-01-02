@@ -47,6 +47,14 @@ impl Default for ShellStyle {
 }
 
 impl ShellStyle {
+    pub(super) fn backdrop_access(&self) -> GlassAccess {
+        if self.liquid_glass {
+            self.glass_access.for_liquid_glass()
+        } else {
+            self.glass_access
+        }
+    }
+
     pub(super) fn glass_enabled(&self, plate: Option<&crate::glass::Plate>) -> bool {
         self.liquid_glass || plate.is_some()
     }
@@ -99,7 +107,7 @@ impl<'a> ShellPainter<'a> {
         startup: &crate::greeting::Startup,
         now: f64,
     ) {
-        let top = if self.viewport.island { 8.0 } else { 0.0 };
+        let top = self.viewport.shell_top(frame);
         self.paint_glass_backdrop(frame, top, Some((WHITE, 1.)));
         self.shell(frame, top);
         let center = f64::from(WIDTH) / 2.0;
@@ -192,12 +200,24 @@ impl<'a> ShellPainter<'a> {
         }
         let left = (f64::from(WIDTH) - frame.width) * 0.5;
         let clip = self.viewport.clip(left, top, (frame.width, frame.height));
-        match (self.style.glass_access, self.glass) {
+        match (self.style.backdrop_access(), self.glass) {
             (GlassAccess::Live, Some(plate)) => {
-                plate.paint(self.surface, frame, (self.viewport.scale, top));
+                if plate.composition_frame().is_some() {
+                    let stride = self.surface.width() as usize;
+                    let pixels = self.surface.as_mut().as_chunks_mut::<4>().0;
+                    for row in clip.top..clip.bottom {
+                        let start = row as usize * stride;
+                        pixels[start + clip.left as usize..start + clip.right as usize].fill([0; 4]);
+                    }
+                } else {
+                    plate.paint(self.surface, frame, (self.viewport.scale, top));
+                    if ink.is_none() {
+                        crate::glass::Plate::compress_highlights(self.surface, clip);
+                    }
+                }
                 if let Some(text) = ink {
                     let glow = super::shadow::radial_glow(frame.glow, 0.);
-                    plate.protect_text(self.surface, clip, text, glow);
+                    plate.protect_text((self.surface, clip), text, glow);
                 }
             }
             (GlassAccess::Contrast { fill, ink }, _) => {
@@ -252,6 +272,9 @@ impl<'a> ShellPainter<'a> {
         let rows = self.viewport.rows(0.0, top + frame.height + spread + 4.0);
         *self.dirty = self.mark_damage(&columns, rows.end);
         clear_outside(self.surface, &columns, rows.end);
+        if self.glass.and_then(crate::glass::Plate::composition_frame).is_some() {
+            return;
+        }
         let island_t = self.viewport.island_t(frame);
         let profile = GlassShadow {
             frame,

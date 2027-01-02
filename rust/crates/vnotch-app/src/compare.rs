@@ -1504,14 +1504,9 @@ pub fn system_tray_motion(directory: &Path) -> Result<()> {
             invisible: false,
         };
         for dpi in [96, 120, 144] {
-            let mut view = View::new(dpi, &locale, &state)?;
-            for (phase, anchor) in [
-                ("bottom", (0.5, 1.0)),
-                ("right", (1.0, 1.0)),
-                ("left", (0.0, 0.0)),
-                ("reduced", (0.5, 1.0)),
-            ] {
-                let scene = (language, dpi, phase, anchor);
+            let mut view = View::new(dpi, &locale, &state, i32::MAX)?;
+            for phase in ["bottom", "right", "left", "reduced"] {
+                let scene = (language, dpi, phase);
                 let score = taskbar_entrance(directory, &mut trace, &mut view, scene)?;
                 minimum = minimum.min(score);
             }
@@ -1529,7 +1524,7 @@ fn taskbar_entrance(
     directory: &Path,
     trace: &mut File,
     view: &mut crate::system_tray::View,
-    (language, dpi, phase, anchor): (&str, u32, &str, (f64, f64)),
+    (language, dpi, phase): (&str, u32, &str),
 ) -> Result<f64> {
     let mut menu = crate::system_tray::Menu::default();
     menu.reduced = phase == "reduced";
@@ -1541,7 +1536,7 @@ fn taskbar_entrance(
             crate::frame_batch::open(directory.join("wpf/system-tray-motion").join(&name))?
                 .into_rgba8();
         let elapsed = f64::from(frame) * 1000.0 / 60.0;
-        let native = view.opening(&menu, (elapsed, elapsed), anchor)?;
+        let native = view.opening(&menu, (elapsed, elapsed))?;
         if frame == 0 {
             if &expected != native || native.as_raw().iter().any(|&b| b != 0) {
                 return Err(format!("Visible taskbar menu at start of {name}").into());
@@ -1588,9 +1583,14 @@ pub fn system_tray(directory: &Path) -> Result<()> {
                             hidden,
                             invisible: private,
                         },
+                        i32::MAX,
                     )?;
                     let mut menu = Menu::default();
-                    let states = if hidden || private { 1 } else { 8 };
+                    let states = if hidden || private {
+                        1
+                    } else {
+                        crate::system_tray::ROWS.len() + 1
+                    };
                     for state in 0..states {
                         let section = if state == 0 {
                             format!("{visibility}-{privacy}")
@@ -1598,7 +1598,7 @@ pub fn system_tray(directory: &Path) -> Result<()> {
                             menu.navigate(false, 0.0);
                             format!("hover-{}", state - 1)
                         };
-                        let native = view.opening(&menu, (200.0, 200.0), (0.5, 1.0))?;
+                        let native = view.opening(&menu, (200.0, 200.0))?;
                         let file = format!("{section}-{dpi}.png");
                         let reference = crate::frame_batch::open(
                             directory.join("wpf/system-tray").join(language).join(&file),

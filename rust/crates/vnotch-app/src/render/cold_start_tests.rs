@@ -127,6 +127,7 @@ fn verify_display_network_and_tray_menu_lazy_draw(
             hidden: false,
             invisible: false,
         },
+        i32::MAX,
     )?;
     assert!(!crate::display_view::atlas_initialized() && !crate::network_view::atlas_initialized());
     assert!(!crate::system_tray::atlas_initialized());
@@ -140,7 +141,7 @@ fn verify_display_network_and_tray_menu_lazy_draw(
     );
     network.draw(&net_menu, locale, "default")?;
     assert!(crate::network_view::atlas_initialized());
-    let _ = system_tray.opening(&crate::system_tray::Menu::default(), (0.0, 1.0), (0.5, 0.5))?;
+    let _ = system_tray.opening(&crate::system_tray::Menu::default(), (0.0, 1.0))?;
     assert!(crate::system_tray::atlas_initialized());
     Ok(())
 }

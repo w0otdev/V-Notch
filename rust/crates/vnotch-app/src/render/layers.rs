@@ -248,14 +248,15 @@ pub(super) fn composite_scaled_over(
     (src_origin, clip): ((f64, f64), Clip),
     (pivot, zoom): ((f64, f64), f64),
 ) {
+    let (scale_x, scale_y) = crate::motion::liquid_axes(zoom);
     let (w, h) = (f64::from(src.width()), f64::from(src.height()));
     for row in clip.top..clip.bottom {
-        let sy = ((f64::from(row) + 0.5 - pivot.1) / zoom + pivot.1 - src_origin.1) / h;
+        let sy = ((f64::from(row) + 0.5 - pivot.1) / scale_y + pivot.1 - src_origin.1) / h;
         let Some(line) = ArtworkRow::new(src, sy) else {
             continue;
         };
         for col in clip.left..clip.right {
-            let sx = ((f64::from(col) + 0.5 - pivot.0) / zoom + pivot.0 - src_origin.0) / w;
+            let sx = ((f64::from(col) + 0.5 - pivot.0) / scale_x + pivot.0 - src_origin.0) / w;
             let Some(sample) = ArtworkSample::new(sx, src.width()) else {
                 continue;
             };
@@ -282,16 +283,17 @@ pub(super) fn composite_scaled_layer(
         return;
     }
     let (width, height) = (f64::from(src.width()), f64::from(src.height()));
+    let (scale_x, scale_y) = crate::motion::liquid_axes(zoom);
     cols.clear();
     cols.extend((clip.left..clip.right).map(|col| {
-        let sx = ((f64::from(col) + 0.5 - pivot.0) / zoom + pivot.0) / width;
+        let sx = ((f64::from(col) + 0.5 - pivot.0) / scale_x + pivot.0) / width;
         ArtworkSample::new(sx, src.width())
     }));
     let stride = dst.width() as usize;
     let (left, span) = (clip.left as usize, cols.len());
     let dst_px = dst.as_mut().as_chunks_mut::<4>().0;
     for_each_shell_row(dst_px, stride, clip.top..clip.bottom, |row, full_line| {
-        let sy = ((f64::from(row) + 0.5 - dy - pivot.1) / zoom + pivot.1) / height;
+        let sy = ((f64::from(row) + 0.5 - dy - pivot.1) / scale_y + pivot.1) / height;
         let Some(line) = ArtworkRow::new(src, sy) else {
             return;
         };
@@ -313,14 +315,15 @@ pub(super) fn composite_scaled_patch(
     (ox, oy): (u32, u32),
     (pivot, zoom): ((f64, f64), f64),
 ) {
+    let (scale_x, scale_y) = crate::motion::liquid_axes(zoom);
     let (w, h) = (f64::from(src.width()), f64::from(src.height()));
     for row in 0..src.height() {
-        let sy = ((f64::from(row) + 0.5 - pivot.1) / zoom + pivot.1) / h;
+        let sy = ((f64::from(row) + 0.5 - pivot.1) / scale_y + pivot.1) / h;
         let Some(line) = ArtworkRow::new(src, sy) else {
             continue;
         };
         for col in 0..src.width() {
-            let sx = ((f64::from(col) + 0.5 - pivot.0) / zoom + pivot.0) / w;
+            let sx = ((f64::from(col) + 0.5 - pivot.0) / scale_x + pivot.0) / w;
             let Some(sample) = ArtworkSample::new(sx, src.width()) else {
                 continue;
             };

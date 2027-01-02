@@ -23,9 +23,9 @@ impl<'a> PrivacyLayer<'a> {
         }
     }
 
-    pub(super) fn draw(&mut self, frame: &Frame, top: f64, idle_widget: &str) {
+    pub(super) fn draw(&mut self, frame: &Frame, top: f64, has_idle_widget: bool) {
         if let Some(dot) = frame.privacy {
-            if idle_widget == "none" && frame.music.is_none() {
+            if !has_idle_widget && frame.music.is_none() {
                 let (clip, _) = self.dot_bounds(frame, top);
                 let image = image::imageops::crop_imm(
                     &*self.surface,
@@ -41,7 +41,7 @@ impl<'a> PrivacyLayer<'a> {
         }
     }
 
-    pub(super) fn redraw(&mut self, frame: &Frame, top: f64, idle_widget: &str) -> bool {
+    pub(super) fn redraw(&mut self, frame: &Frame, top: f64, has_idle_widget: bool) -> bool {
         let Some((mut cached, image)) = self.base.take() else {
             return false;
         };
@@ -54,7 +54,7 @@ impl<'a> PrivacyLayer<'a> {
         cached.privacy = Some(dot);
         if !same_margin
             || without_timestamps(*frame) != without_timestamps(cached)
-            || idle_widget != "none"
+            || has_idle_widget
         {
             return false;
         }

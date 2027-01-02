@@ -70,12 +70,10 @@ impl PointerInput<'_> {
         ];
         let mx = x.clamp(8., 720. - 196.);
         let my = y.clamp(12., 480.);
-        self.model.context_menu = Some(ContextMenu::open_at(
-            (mx, my),
-            items,
-            188.,
-            (now, self.model.reduced),
-        ));
+        self.model.context_menu = Some(
+            ContextMenu::open_at((mx, my), items, 188., (now, self.model.reduced))
+                .with_glass(self.model.liquid_glass()),
+        );
     }
 
     pub(super) fn input_click(&mut self, msg: &MSG, x: f64, now: f64) -> Result<()> {
@@ -90,7 +88,7 @@ impl PointerInput<'_> {
 
 impl SearchSession<'_> {
     pub(super) fn run_context_action(&mut self, action: ContextAction) -> Result<()> {
-        self.model.context_menu = None;
+        self.model.dismiss_context(super::elapsed_ms(self.epoch));
         match action {
             ContextAction::Copy => self.shell.host.copy_selection(),
             ContextAction::Paste => {
@@ -112,6 +110,9 @@ impl SpotlightMouse<'_> {
             return Ok(());
         };
         let hit = menu.hit(x, y);
+        if message == WM_MOUSEMOVE {
+            menu.buttons.drag((x, y));
+        }
         self.input.shell.host.set_cursor(if hit.is_some() {
             CursorKind::Hand
         } else {
@@ -121,11 +122,12 @@ impl SpotlightMouse<'_> {
             WM_LBUTTONDOWN if hit.is_some() => {
                 menu.set_focus(hit, now, reduced);
                 menu.set_pressed(hit, now, reduced);
+                menu.buttons.drag((x, y));
                 // SAFETY: The event runs on the UI thread that owns this live capture window.
                 unsafe { SetCapture(self.input.shell.host.hwnd) };
             }
             WM_LBUTTONDOWN | WM_RBUTTONUP if !menu.contains(x, y) => {
-                self.input.model.context_menu = None;
+                self.input.model.dismiss_context(now);
             }
             WM_MOUSEMOVE => menu.set_focus(hit, now, reduced),
             WM_LBUTTONUP => {
@@ -171,6 +173,11 @@ impl SpotlightMouse<'_> {
         if on_toggle && msg.message == WM_LBUTTONDOWN {
             self.input.toggle_ai()?;
             if !self.input.model.reduced {
+                self.input.model.header_button.set(true, true, (now, false));
+                self.input
+                    .model
+                    .header_button
+                    .set(true, false, (now, false));
                 self.input.model.header_press.snap(1.);
                 self.input.model.header_press.set(0., now, 120.);
             }

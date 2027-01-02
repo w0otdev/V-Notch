@@ -215,7 +215,7 @@ pub struct Display {
     pub id: String,
     pub name: String,
     bounds: RECT,
-    work: RECT,
+    pub(crate) work: RECT,
     primary: bool,
 }
 

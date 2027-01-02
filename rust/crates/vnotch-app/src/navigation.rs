@@ -1,4 +1,4 @@
-use super::motion::{Curve, ValueTween, mix, progress};
+use super::motion::{ButtonSpring, Curve, ValueTween, button_ease, mix, progress, rubber_band};
 use vnotch_core::platform::{
     NotchView,
     nav_tabs::{
@@ -118,7 +118,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_hover_uses_apple_out_opacity_without_press_squish() {
+    fn tab_hover_keeps_opacity_separate_from_spring_scale() {
         let mut tabs = Navigation::new(&NotchSettings::default());
         assert!((tabs.icons(0.0)[0].opacity - 1.0).abs() < 1e-9);
         assert!((tabs.icons(0.0)[1].opacity - 0.45).abs() < 1e-9);
@@ -126,9 +126,12 @@ mod tests {
         assert!(tabs.animating(175.0));
         let mid = tabs.icons(175.0)[1];
         assert!(mid.hover > 0.5 && mid.opacity > 0.75);
-        assert_eq!(tabs.icons(280.0)[1].press, 0.0);
-        tabs.set_active(NotchView::Secondary, 300.0, false);
-        assert!(tabs.hover(None, 300.0, false));
+        assert!(tabs.icons(280.0)[1].press > 0.0);
+        assert!(tabs.press((51.0, 14.0), 280.0));
+        assert!(tabs.icons(350.0)[1].press < 0.0);
+        assert_eq!(tabs.release(350.0, false), Release::Cancel);
+        tabs.set_active(NotchView::Secondary, 350.0, false);
+        assert!(tabs.hover(None, 350.0, false));
         assert!(!tabs.animating(600.0));
         assert!((tabs.icons(600.0)[1].opacity - 1.0).abs() < 1e-9);
         assert!((tabs.icons(600.0)[0].opacity - 0.45).abs() < 1e-9);
@@ -180,6 +183,21 @@ mod tests {
         assert!(tabs.dragging());
         assert!(tabs.hover(Some((60.0, 14.0)), 30.0, true));
         assert!(tabs.icons(30.0)[1].hover.abs() < 1e-9);
+        Ok(())
+    }
+
+    #[test]
+    fn pulling_beyond_the_first_slot_meets_resistance_then_returns() -> crate::Result<()> {
+        let mut tabs = Navigation::new(&NotchSettings::default());
+        assert!(tabs.press((25.0, 14.0), 0.0));
+        tabs.move_to(15.0, 10.0)?;
+        tabs.move_to(-400.0, 20.0)?;
+        let edge = tabs.icons(50.0)[0].offset;
+        assert!(edge < 0.0 && edge > -PITCH * 0.5);
+        assert_eq!(tabs.release(50.0, true), Release::Cancel);
+        assert_eq!(tabs.icons(50.0)[0].offset, edge);
+        assert!(tabs.icons(120.0)[0].offset > 0.0);
+        assert_eq!(tabs.icons(400.0)[0].offset, 0.0);
         Ok(())
     }
 
@@ -238,6 +256,7 @@ pub struct Navigation {
     active: Option<usize>,
     hovered: Option<usize>,
     hover_fades: [ValueTween; TAB_COUNT],
+    buttons: [ButtonSpring; TAB_COUNT],
     opacities: [ValueTween; TAB_COUNT],
     changed: f64,
     settling: bool,
@@ -271,6 +290,7 @@ impl Navigation {
             active: Some(0),
             hovered: None,
             hover_fades: [ValueTween::snap(0.0, Curve::AppleOut); TAB_COUNT],
+            buttons: [ButtonSpring::default(); TAB_COUNT],
             opacities: std::array::from_fn(|i| {
                 ValueTween::snap(if i == 0 { 1.0 } else { 0.45 }, Curve::AppleOut)
             }),
@@ -411,6 +431,13 @@ impl Navigation {
             point.and_then(|p| self.slots().nth(Self::slot(p)?))
         };
         self.hovered = active;
+        let held = self
+            .drag
+            .filter(|d| d.lifted.is_none())
+            .and_then(|d| self.slots().nth(d.initial));
+        for (index, button) in self.buttons.iter_mut().enumerate() {
+            button.set(active == Some(index), held == Some(index), (now, reduced));
+        }
         let duration = if reduced { 0.0 } else { 200.0 };
         let mut changed = false;
         for (index, fade) in self.hover_fades.iter_mut().enumerate() {
@@ -424,6 +451,7 @@ impl Navigation {
             return false;
         }
         let icons = self.icons(now);
+        self.release_press(now);
         self.drag = None;
         self.from = icons;
         self.positions = self.resting();
@@ -441,6 +469,7 @@ impl Navigation {
                     .and_then(|d| d.lifted)
                     .is_some_and(|start| now - start < 200.0));
         drag_motion
+            || (!self.reduced && self.buttons.iter().any(|button| button.animating(now)))
             || self.hover_fades.iter().any(|fade| fade.animating(now))
             || self.opacities.iter().any(|fade| fade.animating(now))
     }
@@ -449,9 +478,10 @@ impl Navigation {
         let Some(slot) = Self::slot(point) else {
             return false;
         };
-        if slot >= self.slots().count() {
+        let Some(index) = self.slots().nth(slot) else {
             return false;
-        }
+        };
+        self.buttons[index].set(true, true, (now, self.reduced));
         self.drag = Some(Drag {
             start: now,
             anchor: point.0,
@@ -472,6 +502,7 @@ impl Navigation {
             if distance <= 4.0 && (now - drag.start < 160.0 || distance <= 2.0) {
                 return Ok(());
             }
+            self.release_press(now);
             drag.lifted = Some(now);
             drag.anchor = x;
         }
@@ -499,21 +530,31 @@ impl Navigation {
     }
 
     pub fn icons(&self, now: f64) -> [Icon; TAB_COUNT] {
-        let ease = |t| super::motion::spline(t, (0.32, 0.72), (0.0, 1.0));
+        let ease = button_ease;
         let mut icons = self.positions;
         let duration = if self.settling { 220.0 } else { 240.0 };
         let t = ease(progress(now - self.changed, duration));
-        if !self.reduced && t < 1.0 {
+        if !self.reduced && now - self.changed < duration {
             for (icon, from) in icons.iter_mut().zip(self.from) {
-                icon.offset = mix(from.offset, icon.offset, t);
-                icon.lift = mix(from.lift, icon.lift, t);
+                icon.offset = from.offset + (icon.offset - from.offset) * t;
+                icon.lift = from.lift + (icon.lift - from.lift) * t;
             }
         }
         if let Some(drag) = self.drag
             && let Some(start) = drag.lifted
             && let Some(index) = self.slots().nth(drag.initial)
         {
-            icons[index].offset = self.positions[index].offset + drag.delta;
+            let raw = self.positions[index].offset + drag.delta;
+            let last = (0_u32..)
+                .zip(self.slots())
+                .last()
+                .map_or(0.0, |(i, _)| f64::from(i) * PITCH);
+            let edge = raw.clamp(0.0, last);
+            icons[index].offset = if self.reduced {
+                edge
+            } else {
+                edge + rubber_band(raw - edge, PITCH * 0.4)
+            };
             icons[index].lift = if self.reduced {
                 1.0
             } else {
@@ -523,13 +564,25 @@ impl Navigation {
         for (index, icon) in icons.iter_mut().enumerate() {
             icon.hover = self.hover_fades[index].value(now);
             icon.opacity = mix(self.opacities[index].value(now), 1.0, icon.lift);
-            icon.press = 0.0;
+            icon.press = if self.reduced {
+                0.0
+            } else {
+                self.buttons[index].scale(now, 0.86) - 1.0
+            };
         }
         icons
     }
 
+    fn release_press(&mut self, now: f64) {
+        let index = self.drag.and_then(|drag| self.slots().nth(drag.initial));
+        if let Some(index) = index {
+            self.buttons[index].set(self.hovered == Some(index), false, (now, self.reduced));
+        }
+    }
+
     pub fn release(&mut self, now: f64, clicked: bool) -> Release {
         let icons = self.icons(now);
+        self.release_press(now);
         let Some(drag) = self.drag.take() else {
             return Release::Cancel;
         };

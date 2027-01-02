@@ -41,6 +41,8 @@ use crate::handles::ImmortalRegistry;
 const INIT_TIMEOUT_MS: u32 = 2000;
 const JOIN_TIMEOUT_MS: u32 = 500;
 const FRAME_FRESH_MS: i64 = 500;
+const INITIAL_WAIT_MS: u32 = 12;
+const CACHED_WAIT_MS: u32 = 2;
 const SETTLE_MS: u64 = 400;
 const MAX_FRAME_ROWS: i32 = 16_384;
 const MAX_STRIDE: i32 = 1 << 18;
@@ -298,11 +300,24 @@ struct FrameState {
     completed_tick_ms: i64,
     completed_filter_version: i32,
     frame_counter: u64,
+    last_copied: u64,
     requested: CaptureRect,
     active_rect: CaptureRect,
 }
 
 impl FrameState {
+    fn wait_ms(&self, previous: u64, filter_ver: i32, budget_ms: u32) -> u32 {
+        if !self.has_completed || self.completed_filter_version != filter_ver {
+            INITIAL_WAIT_MS
+        } else if self.frame_counter != previous {
+            0
+        } else if self.last_copied == self.frame_counter {
+            budget_ms.min(INITIAL_WAIT_MS)
+        } else {
+            budget_ms.min(CACHED_WAIT_MS)
+        }
+    }
+
     fn clear(&mut self) {
         self.has_completed = false;
         self.completed.clear();
@@ -636,6 +651,16 @@ impl MagnifierSource {
 
     /// Triggers a capture request, waits briefly if stale/pending, and copies BGRA into `dst`.
     pub fn capture_into(&self, req: CaptureRect, dst: &mut [u8]) -> bool {
+        self.capture_into_with_budget(req, dst, CACHED_WAIT_MS)
+    }
+
+    /// Allows a cached frame already delivered to the renderer to refresh within its frame budget.
+    pub fn capture_into_with_budget(
+        &self,
+        req: CaptureRect,
+        dst: &mut [u8],
+        budget_ms: u32,
+    ) -> bool {
         if !self.ready.load(Ordering::Acquire)
             || !self.running.load(Ordering::Acquire)
             || !req.is_non_empty()
@@ -647,12 +672,15 @@ impl MagnifierSource {
             return false;
         }
         let previous = self.record_requested_rect(req, vs);
-        self.wait_for_fresh_frame_if_needed(previous);
-        let st = self.frame.lock();
-        if !st.has_usable(req, vs, self.filter_version.load(Ordering::Acquire)) {
+        self.wait_for_fresh_frame_if_needed(previous, budget_ms);
+        let mut st = self.frame.lock();
+        if !st.has_usable(req, vs, self.filter_version.load(Ordering::Acquire))
+            || !copy_crop(&st.completed, st.completed_rect, req, dst)
+        {
             return false;
         }
-        copy_crop(&st.completed, st.completed_rect, req, dst)
+        st.last_copied = st.frame_counter;
+        true
     }
 
     fn record_requested_rect(&self, req: CaptureRect, vs: CaptureRect) -> u64 {
@@ -668,7 +696,7 @@ impl MagnifierSource {
         st.frame_counter
     }
 
-    fn wait_for_fresh_frame_if_needed(&self, previous: u64) {
+    fn wait_for_fresh_frame_if_needed(&self, previous: u64, budget_ms: u32) {
         if cfg!(miri) || self.frame_received_ev.0.is_null() {
             return;
         }
@@ -676,15 +704,13 @@ impl MagnifierSource {
         unsafe {
             let _ = ResetEvent(self.frame_received_ev.0);
             let _ = SetEvent(self.request_ev.0);
-            let ready = {
-                let st = self.frame.lock();
-                st.has_completed
-                    && st.completed_filter_version == self.filter_version.load(Ordering::Acquire)
-            };
-            if !ready {
-                let _ = WaitForSingleObject(self.frame_received_ev.0, 12);
-            } else if self.frame.lock().frame_counter == previous {
-                let _ = WaitForSingleObject(self.frame_received_ev.0, 2);
+            let wait_ms = self.frame.lock().wait_ms(
+                previous,
+                self.filter_version.load(Ordering::Acquire),
+                budget_ms,
+            );
+            if wait_ms > 0 {
+                let _ = WaitForSingleObject(self.frame_received_ev.0, wait_ms);
             }
         }
     }
@@ -1273,6 +1299,24 @@ pub static SOURCES: ImmortalRegistry<MagnifierSource> = ImmortalRegistry::new();
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_already_delivered_frame_waits_for_a_late_magnifier_callback() {
+        let mut frame = FrameState {
+            has_completed: true,
+            completed_filter_version: 7,
+            frame_counter: 10,
+            last_copied: 10,
+            ..Default::default()
+        };
+        assert_eq!(frame.wait_ms(10, 7, 8), 8);
+        assert_eq!(frame.wait_ms(10, 7, 16), 12);
+        assert_eq!(frame.wait_ms(10, 7, 2), 2);
+        frame.frame_counter += 1;
+        assert_eq!(frame.wait_ms(10, 7, 8), 0);
+        assert_eq!(frame.wait_ms(11, 7, 8), 2);
+        assert_eq!(frame.wait_ms(11, 8, 8), 12);
+    }
 
     #[test]
     fn settled_commit_uses_active_rect_and_rejects_undersized_frames() {

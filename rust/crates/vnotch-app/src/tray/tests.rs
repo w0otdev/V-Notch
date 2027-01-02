@@ -466,6 +466,7 @@ fn card_and_action_hover_press_animate_smoothly_and_settle_to_idle() {
     assert!(tray.step(300.0, 920.0));
     let btn = tray.motion.control_pose(&Hit::CardCopy(id));
     assert!(btn.hover > 0.0 && btn.press > 0.0);
+    assert!(btn.transform.scale < 1.0);
     assert!(tray.card_input().end_press(400.0) && tray.set_hover(&Hit::Background, 400.0));
     assert!(tray.step(700.0, 920.0));
     assert_eq!(tray.viewport().card_pose(id), CardPose::default());
@@ -1178,6 +1179,24 @@ fn ct6_menu_anchor_and_mid_open_close_without_flash() {
     assert!(tray.open_menu_at(&Hit::Card(id), (900.0, 240.0), 200.0));
     let flipped = tray.motion.menu.surface_pose();
     assert!(flipped.anchor.0 > 0.5 && flipped.x > 0.0 && flipped.y > 0.0);
+}
+
+#[test]
+fn glass_groups_reopens_from_the_visible_frame() {
+    let (mut tray, id) = sample_card_tray();
+    tray.motion.menu.liquid = true;
+    assert!(tray.open_menu_at(&Hit::Card(id), (40., 80.), 10.));
+    tray.set_hover(&Hit::Groups, 20.);
+    tray.step(70., 920.);
+    tray.set_hover(&Hit::Copy, 80.);
+    tray.step(110., 920.);
+    let visible = tray.motion.menu.closing_submenu_pose().unwrap();
+    assert!(visible.opacity > 0.);
+    tray.set_hover(&Hit::Groups, 110.);
+    assert_eq!(
+        tray.motion.menu.submenu_pose().unwrap().opacity,
+        visible.opacity
+    );
 }
 
 #[test]

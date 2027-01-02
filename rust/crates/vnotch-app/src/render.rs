@@ -114,7 +114,7 @@ impl Renderer {
     }
 
     pub(crate) fn live_glass(&self) -> bool {
-        self.style.glass_access == crate::glass::GlassAccess::Live
+        self.style.backdrop_access() == crate::glass::GlassAccess::Live
     }
 
     pub(crate) fn refresh_glass_access(&mut self) {
@@ -127,22 +127,58 @@ impl Renderer {
     }
 
     pub fn set_glass(&mut self, plate: Option<crate::glass::Plate>) {
+        self.replace_glass(plate);
+    }
+
+    pub(crate) fn replace_glass(
+        &mut self,
+        plate: Option<crate::glass::Plate>,
+    ) -> Option<crate::glass::Plate> {
         let plate = plate.filter(|_| self.live_glass());
         if self.glass.is_none() && plate.is_none() {
-            return;
+            return None;
         }
         if plate.is_none() {
             self.content_shadow = ContentShadow::default();
         }
-        self.glass = plate;
         self.cache.previous = None;
         self.cache.invalidate_overlays();
+        std::mem::replace(&mut self.glass, plate)
     }
 
     pub fn align_glass(&mut self, request: &crate::glass::worker::Request) {
         if let Some(plate) = &mut self.glass {
             plate.align(request);
         }
+    }
+
+    pub(crate) fn has_composed_glass(&self) -> bool {
+        self.glass.as_ref().and_then(crate::glass::Plate::composition_frame).is_some()
+    }
+
+    pub(crate) fn materialize_glass(&mut self) -> crate::Result<()> {
+        if let Some(plate) = &mut self.glass {
+            plate.materialize()?;
+            self.cache.invalidate_overlays();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn composition(&self, frame: &Frame, mirrored: bool) -> Option<crate::glass::ComposedGlass> {
+        let plate = self.glass.as_ref()?;
+        let viewport = Viewport::from_renderer(self);
+        let island = viewport.island_t(frame);
+        let radius = frame.radius.min(frame.width.min(frame.height) * 0.5);
+        let shape = crate::glass::GlassShape {
+            size: (frame.width, frame.height),
+            center_x: f64::from(WIDTH) * 0.5,
+            top: viewport.shell_top(frame),
+            scale: self.scale,
+            radii: (radius * island.clamp(0., 1.), radius),
+            power: plate.power,
+        };
+        let surface = crate::glass::GlassSurface::Notch { glow: frame.glow, mirrored };
+        plate.compose(shape, surface, self.style.enable_shadow)
     }
 
     pub fn configure(&mut self, data: &vnotch_core::settings::NotchSettings) {
@@ -232,9 +268,8 @@ impl Renderer {
 
     pub fn draw(&mut self, frame: &Frame, time: &SYSTEMTIME, view: &MainView) -> super::Result<()> {
         if self.style.liquid_glass {
-            self.style.compact_ink = match (self.style.glass_access, self.glass.as_ref()) {
-                (crate::glass::GlassAccess::Contrast { ink, .. }, _) => ink,
-                (_, Some(plate)) => plate.compact_ink(frame, self.style.compact_ink),
+            self.style.compact_ink = match self.style.glass_access {
+                crate::glass::GlassAccess::Contrast { ink, .. } => ink,
                 _ => crate::canvas::WHITE,
             };
         }

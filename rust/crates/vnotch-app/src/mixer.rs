@@ -6,7 +6,8 @@ use vnotch_core::audio::mixer::{AudioDeviceInfo, AudioMixerSnapshot, AudioSessio
 use vnotch_core::foundation::math::{MotionMode, elastic_slider_overscroll};
 
 use super::motion::{
-    Curve, HoverFade, PressBounce, ValueTween, exponential, haptic_bounce, mix, progress,
+    ButtonSprings, ButtonTransform, Curve, HoverFade, ValueTween, exponential, haptic_bounce, mix,
+    progress,
 };
 
 pub const ROW_HEIGHT: f64 = 42.0;
@@ -158,6 +159,26 @@ mod tests {
     }
 
     #[test]
+    fn liquid_device_menu_reverses_at_its_current_size_and_releases_hits() {
+        let mut mixer = loaded();
+        mixer.configure(&vnotch_core::settings::NotchSettings {
+            notch_style: "LiquidGlass".into(),
+            ..Default::default()
+        });
+        mixer.press((522., 85.), 0.);
+        let menu = mixer.menu.unwrap();
+        let mid = menu.visible_height(50.);
+        assert!(mid > 28. && mid < menu.height);
+        mixer.press((262., 85.), 50.);
+        assert!(mixer.menu.is_none());
+        let closing = mixer.closing_menu.unwrap();
+        assert_eq!(closing.visible_height(50.), mid);
+        assert!(closing.visible_height(100.) < mid);
+        mixer.set_reduced(true);
+        assert!(mixer.closing_menu.is_none());
+    }
+
+    #[test]
     fn device_menus_require_an_explicit_choice() {
         let mut mixer = loaded();
         assert!(mixer.press((522.0, 85.0), 0.0).is_none());
@@ -187,6 +208,14 @@ mod tests {
             Some(Write::Volume(Row::Output, 0.0))
         );
         assert!(mixer.mute_feedback(Row::Output, 490.0).2 > 0.1);
+        mixer.point(Some((252.0, 85.0)), 490.0);
+        let button = mixer.mute_feedback(Row::Output, 490.0).1;
+        assert!(button.scale < 1.0 && button.offset.0 > 0.0);
+        mixer.release(490.0);
+        assert_eq!(
+            mixer.mute_feedback(Row::Output, 720.0).1,
+            ButtonTransform::default()
+        );
         assert_eq!(
             mixer.press((222.0, 85.0), 700.0),
             Some(Write::Volume(Row::Output, 1.0))
@@ -421,6 +450,8 @@ pub struct Menu {
     offset_target: f64,
     pub slide: f64,
     pub start: f64,
+    liquid: bool,
+    exit: Option<(f64, f64)>,
 }
 
 impl Menu {
@@ -444,20 +475,44 @@ impl Menu {
             offset_target: 0.0,
             slide: if upward { 8.0 } else { -8.0 },
             start: now,
+            liquid: false,
+            exit: None,
         }
     }
 
     pub fn fade(self, now: f64) -> f64 {
+        if self.liquid {
+            if let Some((start, from)) = self.exit {
+                return from * crate::menu_motion::menu_progress((now - start) / 1000., true);
+            }
+            return crate::menu_motion::menu_progress((now - self.start) / 1000., false);
+        }
         1.0 - (1.0 - progress(now - self.start, 160.0)).powi(3)
     }
 
+    pub fn visible_height(self, now: f64) -> f64 {
+        if self.liquid {
+            crate::motion::mix(28., self.height, self.fade(now))
+        } else {
+            self.height
+        }
+    }
+
     pub fn top(self, now: f64) -> f64 {
+        if self.liquid {
+            let source = if self.slide > 0. {
+                self.y + self.height + 4.
+            } else {
+                self.y - 32.
+            };
+            return crate::motion::mix(source, self.y, self.fade(now));
+        }
         self.y + self.slide * (1.0 - self.fade(now))
     }
 
     pub fn contains(self, point: (f64, f64), now: f64) -> bool {
         (493.0..683.0).contains(&point.0)
-            && (5.0..self.height - 5.0).contains(&(point.1 - self.top(now)))
+            && (5.0..self.visible_height(now) - 5.0).contains(&(point.1 - self.top(now)))
     }
 }
 
@@ -504,12 +559,20 @@ impl RowFade {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Button {
+    Mute(Row),
+    Device(Row),
+    Header(bool),
+}
+
 #[derive(Default)]
 pub struct Mixer {
     pub snapshot: AudioMixerSnapshot,
     pub system: Section,
     pub apps: Section,
     pub menu: Option<Menu>,
+    pub(crate) closing_menu: Option<Menu>,
     pub scroll: f64,
     scroll_target: f64,
     last_scroll_ms: Option<f64>,
@@ -532,8 +595,8 @@ pub struct Mixer {
     mute_hover: RowFade,
     device_hover: RowFade,
     header_hover: [HoverFade; 2],
-    mute_press: Option<(Row, PressBounce)>,
-    device_press: Option<(Row, PressBounce)>,
+    pressed: Option<Button>,
+    buttons: ButtonSprings<Button>,
     saved_levels: Vec<(Row, f32)>,
     mute_morph: Vec<(Row, ValueTween)>,
     chevron: Option<(Row, ValueTween)>,
@@ -550,6 +613,7 @@ fn count(items: usize) -> f64 {
 impl Mixer {
     pub fn set_reduced(&mut self, reduced: bool) {
         if reduced && !self.reduced {
+            self.buttons = ButtonSprings::default();
             self.reveal_start = None;
             self.loaded = self.loaded.map(|_| -500.0);
             self.fit = self.fit.map(|(_, from)| (-300.0, from));
@@ -557,9 +621,10 @@ impl Mixer {
             self.apps.start = -260.0;
             self.scroll = self.scroll_target;
             if let Some(menu) = &mut self.menu {
-                menu.start = -160.0;
+                menu.start = if menu.liquid { -2000. } else { -160. };
                 menu.offset = menu.offset_target;
             }
+            self.closing_menu = None;
             self.last_scroll_ms = None;
             self.hover_start = -350.0;
             self.leaving = None;
@@ -589,6 +654,12 @@ impl Mixer {
     pub fn configure(&mut self, data: &vnotch_core::settings::NotchSettings) {
         self.accent = Some(crate::settings_view::dialog_palette(&data.accent_color)[0]);
         self.liquid_glass = data.notch_style.eq_ignore_ascii_case("liquidglass");
+        if let Some(menu) = &mut self.menu {
+            menu.liquid = self.liquid_glass;
+        }
+        if !self.liquid_glass {
+            self.closing_menu = None;
+        }
     }
 
     pub fn accent_color(&self) -> [u8; 3] {
@@ -668,6 +739,9 @@ impl Mixer {
             self.menu = None;
             self.menu_highlight = None;
             self.set_chevron(menu.row, 0.0, now);
+        }
+        if self.closing_menu.is_some_and(|menu| !valid(menu.row)) {
+            self.closing_menu = None;
         }
         self.saved_levels.retain(|&(row, _)| valid(row));
         self.mute_morph.retain(|&(row, _)| valid(row));
@@ -875,6 +949,9 @@ impl Mixer {
         let dt = self
             .last_scroll_ms
             .map_or(0.0, |last| ((now - last) * 0.001).max(0.0));
+        if self.closing_menu.is_some_and(|m| m.fade(now) <= 0.) {
+            self.closing_menu = None;
+        }
         let list_changed = self.advance_list_scroll(now, dt);
         let menu_changed = self.advance_menu_scroll(now, dt);
         self.last_scroll_ms = self.scroll_animating().then_some(now);
@@ -956,12 +1033,27 @@ impl Mixer {
                 && self.row_at(point.1, now).is_some())
     }
 
+    pub fn holding_button(&self) -> bool {
+        self.pressed.is_some()
+    }
+
+    fn press_button(&mut self, button: Button, point: (f64, f64), now: f64) {
+        self.pressed = Some(button);
+        self.buttons.step(now, self.reduced);
+        self.buttons
+            .sync(Some(&button), Some(&button), self.reduced);
+        self.buttons.drag(point);
+    }
+
     pub fn press(&mut self, point: (f64, f64), now: f64) -> Option<Write> {
+        if self.holding_button() {
+            self.release(now);
+        }
         self.last_now = now;
         let (x, y) = point;
         if let Some(menu) = self.menu.take() {
             if (488.0..688.0).contains(&x)
-                && (0.0..menu.height).contains(&(y - menu.top(now)))
+                && (0.0..menu.visible_height(now)).contains(&(y - menu.top(now)))
                 && !menu.contains(point, now)
             {
                 self.menu = Some(menu);
@@ -969,12 +1061,20 @@ impl Mixer {
             }
             self.set_chevron(menu.row, 0.0, now);
             self.menu_highlight = None;
+            if menu.liquid && !self.reduced {
+                self.closing_menu = Some(Menu {
+                    exit: Some((now, menu.fade(now))),
+                    ..menu
+                });
+            }
             return self.choose(menu, point, now);
         }
         if y < SYSTEM_TOP || self.loaded.is_none_or(|start| now < start + 415.0) {
             return None;
         }
         if (19.0..215.0).contains(&x) && self.press_header(y, now) {
+            let system = (0.0..17.9).contains(&(y + self.scroll - SYSTEM_TOP));
+            self.press_button(Button::Header(system), point, now);
             return None;
         }
         let (row, center) = self.row_at(y, now)?;
@@ -1008,13 +1108,18 @@ impl Mixer {
         let devices = self.devices(row);
         if (488.0..688.0).contains(&x) && (center - y).abs() <= 14.0 && !devices.is_empty() {
             let size = (self.height(now), 10.0 + MENU_ITEM * count(devices.len()));
-            let start = if self.reduced { now - 160.0 } else { now };
-            self.menu = Some(Menu::new(row, center, size, start));
-            self.trigger_device_press(row, now);
+            let start = if self.reduced { now - 2000. } else { now };
+            self.closing_menu = None;
+            self.menu = Some(Menu {
+                liquid: self.liquid_glass,
+                ..Menu::new(row, center, size, start)
+            });
+            self.press_button(Button::Device(row), point, now);
             self.set_chevron(row, 1.0, now);
             return None;
         }
         if (210.0..234.0).contains(&x) && (center - y).abs() <= 14.0 {
+            self.press_button(Button::Mute(row), point, now);
             return Some(self.toggle_mute(row, now));
         }
         if (SLIDER_LEFT..SLIDER_LEFT + SLIDER_WIDTH).contains(&x) {
@@ -1038,9 +1143,6 @@ impl Mixer {
 
     fn toggle_mute(&mut self, row: Row, now: f64) -> Write {
         let current = self.level(row);
-        let mut bounce = PressBounce::default();
-        bounce.trigger(now, 0.82, self.reduced);
-        self.mute_press = Some((row, bounce));
         let next = if current > 0.001 {
             self.saved_levels.retain(|item| item.0 != row);
             self.saved_levels.push((row, current));
@@ -1064,12 +1166,6 @@ impl Mixer {
         self.recent.retain(|item| item.0 != row);
         self.recent.push((row, now + 600.0));
         Write::Volume(row, next)
-    }
-
-    fn trigger_device_press(&mut self, row: Row, now: f64) {
-        let mut bounce = PressBounce::default();
-        bounce.trigger(now, 0.96, self.reduced);
-        self.device_press = Some((row, bounce));
     }
 
     fn set_chevron(&mut self, row: Row, target: f64, now: f64) {
@@ -1128,6 +1224,7 @@ impl Mixer {
         self.pointer = point;
         let mut changed = self.update_slider_hover(point, now);
         changed |= self.update_control_hover(point, now);
+        changed |= point.is_some_and(|p| self.buttons.drag(p));
         changed |= self.update_menu_hover(point, now);
         changed
     }
@@ -1154,6 +1251,13 @@ impl Mixer {
 
     fn update_control_hover(&mut self, point: Option<(f64, f64)>, now: f64) -> bool {
         let (mute, device, sys_hdr, app_hdr) = self.hovered_targets(point, now);
+        let hover = mute
+            .map(Button::Mute)
+            .or_else(|| device.map(Button::Device))
+            .or_else(|| (sys_hdr || app_hdr).then_some(Button::Header(sys_hdr)));
+        self.buttons.step(now, self.reduced);
+        self.buttons
+            .sync(hover.as_ref(), self.pressed.as_ref(), self.reduced);
         let mut changed = self.mute_hover.set(mute, now, self.reduced);
         changed |= self.device_hover.set(device, now, self.reduced);
         changed |= self.header_hover[0].set(sys_hdr, (now, self.reduced));
@@ -1232,36 +1336,33 @@ impl Mixer {
         self.held == Some(row)
     }
 
-    pub fn header_hover(&self, system: bool, now: f64) -> f64 {
-        self.header_hover[usize::from(!system)].value(now)
+    pub fn header_feedback(&self, system: bool, now: f64) -> (f64, ButtonTransform) {
+        let hover = self.header_hover[usize::from(!system)].value(now);
+        (
+            hover,
+            self.buttons.at(&Button::Header(system), now, 0.88, 0.08),
+        )
     }
 
-    pub fn mute_feedback(&self, row: Row, now: f64) -> (f64, f64, f64) {
+    pub fn mute_feedback(&self, row: Row, now: f64) -> (f64, ButtonTransform, f64) {
         let hover = self.mute_hover.value(row, now);
-        let rest = 1.0 + 0.12 * hover;
-        let scale = self
-            .mute_press
-            .filter(|(r, _)| *r == row)
-            .map_or(rest, |(_, bounce)| bounce.scale(now, rest));
+        let button = self.buttons.at(&Button::Mute(row), now, 0.82, 0.12);
         let morph = self
             .mute_morph
             .iter()
             .find(|(r, _)| *r == row)
             .map_or(0.0, |(_, tween)| tween.value(now));
-        (hover, scale, morph)
+        (hover, button, morph)
     }
 
-    pub fn device_feedback(&self, row: Row, now: f64) -> (f64, f64, f64) {
+    pub fn device_feedback(&self, row: Row, now: f64) -> (f64, ButtonTransform, f64) {
         let hover = self.device_hover.value(row, now);
-        let scale = self
-            .device_press
-            .filter(|(r, _)| *r == row)
-            .map_or(1.0, |(_, bounce)| bounce.scale(now, 1.0));
+        let button = self.buttons.at(&Button::Device(row), now, 0.96, 0.02);
         let angle = self
             .chevron
             .filter(|(r, _)| *r == row)
             .map_or(0.0, |(_, tween)| tween.value(now) * std::f64::consts::PI);
-        (hover, scale, angle)
+        (hover, button, angle)
     }
 
     pub fn menu_highlight_y(&self, now: f64) -> Option<f64> {
@@ -1299,7 +1400,8 @@ impl Mixer {
             || now < self.system.start + 260.0
             || now < self.apps.start + 260.0
             || self.fit.is_some_and(|(start, _)| now < start + 300.0)
-            || self.menu.is_some_and(|menu| now < menu.start + 160.0)
+            || self.menu.is_some_and(|menu| menu.fade(now) < 1.)
+            || self.closing_menu.is_some_and(|menu| menu.fade(now) > 0.)
             || self.hover.is_some() && now < self.hover_start + 350.0
             || self
                 .leaving
@@ -1313,8 +1415,7 @@ impl Mixer {
             || self.mute_hover.animating(now)
             || self.device_hover.animating(now)
             || self.header_hover.iter().any(|fade| fade.animating(now))
-            || self.mute_press.is_some_and(|(_, b)| b.animating(now))
-            || self.device_press.is_some_and(|(_, b)| b.animating(now))
+            || self.buttons.moving_at(now)
             || self.mute_morph.iter().any(|(_, t)| t.animating(now))
             || self.chevron.is_some_and(|(_, t)| t.animating(now))
             || self.menu_highlight.is_some_and(|t| t.animating(now))
@@ -1357,6 +1458,9 @@ impl Mixer {
 
     pub fn release(&mut self, now: f64) {
         self.last_now = now;
+        if self.pressed.take().is_some() {
+            self.update_control_hover(self.pointer, now);
+        }
         if let Some(row) = self.held.take() {
             if self.overscroll_row == Some(row) && self.overscroll_px.abs() > 0.5 {
                 self.overscroll_release = Some((row, self.overscroll_px, now));
@@ -1370,6 +1474,7 @@ impl Mixer {
     }
 
     pub fn reset(&mut self, now: f64) {
+        self.closing_menu = None;
         self.release(now);
         if let Some(menu) = self.menu.take() {
             self.set_chevron(menu.row, 0.0, now);

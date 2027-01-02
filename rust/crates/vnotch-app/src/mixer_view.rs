@@ -106,7 +106,7 @@ impl MixerView {
             panel.canvas.target.origin = origin;
             panel.canvas.target.clip = clip;
             panel.canvas.target.opacity = alpha;
-            if let Some(menu) = mixer.menu {
+            if let Some(menu) = mixer.menu.or(mixer.closing_menu) {
                 panel.menu(menu)?;
             }
         }
@@ -262,14 +262,19 @@ impl Panel<'_> {
         };
         let y = top + 8.95;
         let angle = (amount - 1.0) * std::f64::consts::FRAC_PI_2;
-        let hover = self.mixer.header_hover(system, self.now);
+        let (hover, button) = self.mixer.header_feedback(system, self.now);
         let chevron_ink = blend_rgb([138; 3], [220; 3], hover);
-        self.canvas.icon(
+        self.canvas.morph_icon(
+            1.0,
             (self.icons, 6),
-            (23.0, y),
-            (1.0 + 0.08 * hover, angle, chevron_ink),
+            button.point((23.0, y)),
+            (button.scale, angle, chevron_ink),
         );
-        self.canvas.left(title, (35.0, y, 180.0), (15.0, WHITE))?;
+        self.canvas.left(
+            title,
+            (35.0 + button.offset.0, y + button.offset.1, 180.0),
+            (15.0, WHITE),
+        )?;
         let alpha = self.canvas.target.opacity;
         self.canvas.target.opacity *= amount;
         let header_ink = if self.mixer.is_liquid_glass() {
@@ -314,17 +319,19 @@ impl Panel<'_> {
     }
 
     fn mute_button(&mut self, row: Row, y: f64) {
-        let (hover, scale, morph) = self.mixer.mute_feedback(row, self.now);
+        let (hover, button, morph) = self.mixer.mute_feedback(row, self.now);
+        let (x, y) = button.point((222.0, y));
+        let scale = button.scale;
         let base = blend_rgb(MUTED, WHITE, hover);
         let ink = blend_rgb(base, [235, 95, 85], morph);
         self.canvas
-            .icon((self.icons, 3), (222.0, y), (scale, 0.0, ink));
+            .morph_icon(1.0, (self.icons, 3), (x, y), (scale, 0.0, ink));
         if morph > 0.01 {
             let mut pen = ClockCanvas {
                 image: self.canvas.target.image,
                 clip: self.canvas.target.clip,
                 center: (
-                    (self.canvas.target.origin.0 + 222.0) * self.canvas.target.scale,
+                    (self.canvas.target.origin.0 + x) * self.canvas.target.scale,
                     (self.canvas.target.origin.1 + y) * self.canvas.target.scale,
                 ),
                 scale: self.canvas.target.scale * scale,
@@ -371,7 +378,10 @@ impl Panel<'_> {
             .fill([left, y - radius, fill_w, radius * 2.0], radius, accent);
         self.thumb_glow(held, (left + fill_w, y), thumb);
         self.canvas.fill(
-            [left + fill_w - thumb, y - thumb, thumb * 2.0, thumb * 2.0],
+            crate::dialogs::scaled_rect(
+                [left + fill_w - THUMB * 0.5, y - THUMB * 0.5, THUMB, THUMB],
+                2.0 * thumb / THUMB,
+            ),
             thumb,
             WHITE,
         );
@@ -397,13 +407,18 @@ impl Panel<'_> {
 
     fn device(&mut self, row: Row, y: f64) -> Result<()> {
         let choices = self.mixer.devices(row);
-        let (hover, press_scale, chevron_angle) = self.mixer.device_feedback(row, self.now);
-        let w = 200.0 * press_scale;
-        let h = 28.0 * press_scale;
-        let left = 588.0 - w * 0.5;
-        let top = y - h * 0.5;
+        let (hover, button, chevron_angle) = self.mixer.device_feedback(row, self.now);
+        let press_scale = button.scale;
+        let bounds = button.rect([488.0, y - 14.0, 200.0, 28.0]);
+        let (dx, dy) = button.offset;
+        let y = y + dy;
         let border = blend_rgb([38; 3], [64; 3], hover);
-        self.canvas.glass_outline([left, top, w, h], 6.0, border);
+        if self.mixer.is_liquid_glass() {
+            self.canvas
+                .neutral_fill(bounds, button.radius(6.), (border[0], true));
+        } else {
+            self.canvas.glass_outline(bounds, button.radius(6.), border);
+        }
         let (icon, fallback) = match row {
             Row::Output => (0, &self.labels.speakers),
             Row::Input => (1, &self.labels.microphone),
@@ -414,36 +429,49 @@ impl Panel<'_> {
             .find(|d| d.is_default)
             .map_or(fallback, |d| &d.friendly_name);
         let scale = if icon == 4 { 1.0 } else { 13.0 / 16.0 };
-        self.canvas
-            .icon((self.icons, icon), (503.5, y), (scale, 0.0, MUTED));
+        self.canvas.morph_icon(
+            scale,
+            (self.icons, icon),
+            (588.0 + dx - 84.5 * bounds[2] / 200.0, y),
+            (press_scale, 0.0, MUTED),
+        );
         let (color, width) = if choices.is_empty() {
             (MUTED, 165.0)
         } else {
             let ink = blend_rgb(MUTED, WHITE, hover);
-            self.canvas
-                .icon((self.icons, 5), (677.0, y), (1.0, chevron_angle, ink));
+            self.canvas.morph_icon(
+                1.0,
+                (self.icons, 5),
+                (588.0 + dx + 89.0 * bounds[2] / 200.0, y),
+                (press_scale, chevron_angle, ink),
+            );
             (WHITE, 151.0)
         };
-        self.canvas.left(text, (516.0, y, width), (12.0, color))
+        self.canvas.left(
+            text,
+            (588.0 + dx - 72.0 * press_scale, y, width * press_scale),
+            (12.0, color),
+        )
     }
 
-    fn menu_background(&mut self, top: f64, height: f64) {
+    fn menu_background(&mut self, top: f64, height: f64) -> Result<()> {
         if self.mixer.is_liquid_glass() {
-            self.canvas
-                .glass_box([488., top, 200., height], 9., (1. - 28. / 255., 60. / 255.));
+            crate::glass::inline_menu(&mut self.canvas.target, [488., top, 200., height], 9.)?;
         } else {
             self.canvas.fill([488.0, top, 200.0, height], 9.0, [60; 3]);
             self.canvas
                 .fill([489.0, top + 1.0, 198.0, height - 2.0], 8.0, [28; 3]);
         }
+        Ok(())
     }
 
     fn menu(&mut self, menu: Menu) -> Result<()> {
         let top = menu.top(self.now);
         self.canvas.target.opacity *= menu.fade(self.now);
         let glass = self.mixer.is_liquid_glass();
-        self.menu_background(top, menu.height);
-        self.clip_y(top + 5.0, top + menu.height - 5.0);
+        let height = menu.visible_height(self.now);
+        self.menu_background(top, height)?;
+        self.clip_y(top + 5.0, top + height - 5.0);
         if let Some(hy) = self.mixer.menu_highlight_y(self.now) {
             self.canvas.neutral_fill(
                 [493.0, hy - MENU_ITEM / 2.0, 190.0, MENU_ITEM],
@@ -554,6 +582,45 @@ fn apply_scroll_fade(target: &mut Target<'_>, strip: &StripBackup, strength: f64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glass_device_menu_preserves_backdrop_color() -> Result<()> {
+        let mut mixer = Mixer::default();
+        mixer.configure(&vnotch_core::settings::NotchSettings {
+            notch_style: "liquidglass".into(),
+            ..Default::default()
+        });
+        let locale = vnotch_core::i18n::LocaleService::new(&[]);
+        let mut view = MixerView::new(96, &locale)?;
+        let mut image = image::RgbaImage::from_pixel(720, 100, image::Rgba([20, 120, 220, 255]));
+        let target = Target {
+            clip: crate::clock::Clip {
+                left: 0,
+                top: 0,
+                right: 720,
+                bottom: 100,
+            },
+            image: &mut image,
+            origin: (0., 0.),
+            scale: 1.,
+            opacity: 1.,
+        };
+        Panel {
+            canvas: Canvas {
+                target,
+                font: &mut view.font,
+            },
+            labels: &view.labels,
+            icons: mixer_icons()?,
+            strips: &mut view.strips,
+            mixer: &mixer,
+            now: 0.,
+        }
+        .menu_background(10., 80.)?;
+        let [r, _, b, _] = image.get_pixel(580, 50).0;
+        assert!(b.saturating_sub(r) > 140);
+        Ok(())
+    }
 
     #[test]
     fn redirect_preserves_backdrop_during_and_after_transition() -> Result<()> {

@@ -462,8 +462,12 @@ impl DialogMouse<'_> {
                 unsafe { SetCapture(self.input.hwnd) };
                 return Ok(Effect::Paint);
             }
-            if matches!(action, Action::Swatch(..) | Action::Choose(..)) {
+            if matches!(
+                action,
+                Action::Swatch(..) | Action::Choose(..) | Action::Select(..)
+            ) {
                 self.input.editor.input.keyboard_focus = Some(rect);
+                self.input.ui.surface.renderer.pointer_focus(rect);
             }
             self.input.ui.pointer.pressed = Some(rect);
             // SAFETY: The event runs on the UI thread that owns this live capture window.
@@ -500,14 +504,17 @@ impl DialogMouse<'_> {
             {
                 return Ok(Some(Effect::None));
             }
-        } else if let Some((rect, Action::Dropdown(_))) = self.input.ui.surface.renderer.hit(point)
+        } else if let Some((rect, action @ (Action::Dropdown(_) | Action::Record(_)))) =
+            self.input.ui.surface.renderer.hit(point)
         {
             self.input.editor.input.keyboard_focus = Some(rect);
-            self.input
-                .ui
-                .surface
-                .renderer
-                .set_dropdown_from_keyboard(false);
+            if matches!(action, Action::Dropdown(_)) {
+                self.input
+                    .ui
+                    .surface
+                    .renderer
+                    .set_dropdown_from_keyboard(false);
+            }
             return self.page().activate(point, store).map(Some);
         }
         Ok(None)
@@ -556,6 +563,7 @@ impl DialogMouse<'_> {
         store: &crate::settings::Preferences,
     ) -> Result<Effect> {
         let popup_drag = self.input.ui.pointer.popup_drag.is_some();
+        let drag = self.input.editor.input.drag;
         if !self.input.pointer_input().end_capture(msg) {
             return Ok(Effect::None);
         }
@@ -568,13 +576,22 @@ impl DialogMouse<'_> {
             return Ok(Effect::Dropdown);
         }
         let slider_released = self.input.ui.surface.renderer.release_slider_drag();
+        if msg.message == WM_LBUTTONUP
+            && let Some((rect, slider)) = drag
+            && self
+                .input
+                .editor
+                .edit(Action::Slider(slider), (point.0 - rect[0]) / rect[2])
+        {
+            return Ok(Effect::Preview);
+        }
         if let Some(hit) = self.input.ui.pointer.pressed_history.take() {
             return Ok(self.input.history().history_release(hit, msg, point));
         }
         if let Some(effect) = self.input.pointer_input().release_priority_drag(msg, point) {
             return Ok(effect);
         }
-        if self.released_control(msg, point) {
+        if let Some(point) = self.released_control(msg, point) {
             return self.page().activate(point, store);
         }
         Ok(if slider_released {
@@ -584,21 +601,31 @@ impl DialogMouse<'_> {
         })
     }
 
-    fn released_control(&mut self, msg: &MSG, point: (f64, f64)) -> bool {
-        if let Some(rect) = self.input.ui.pointer.pressed.take()
-            && msg.message == WM_LBUTTONUP
-            && crate::settings_view::contains(rect, point)
-            && self
-                .input
-                .ui
-                .surface
-                .renderer
-                .hit(point)
-                .is_some_and(|(current, _)| crate::canvas::same_rect(rect, current))
-        {
-            return true;
+    fn released_control(&mut self, msg: &MSG, point: (f64, f64)) -> Option<(f64, f64)> {
+        let rect = self.input.ui.pointer.pressed.take()?;
+        if msg.message != WM_LBUTTONUP {
+            return None;
         }
-        false
+        let view = &self.input.ui.surface.renderer;
+        let point = view.switch_release_point(rect, point)?;
+        let (current, action) = view.hit(point)?;
+        if crate::canvas::same_rect(rect, current) {
+            return Some(point);
+        }
+        let same_group = match (view.focus_hit(rect), action) {
+            (Some(Action::Choose(a, _)), Action::Choose(b, _)) => {
+                std::ptr::fn_addr_eq(a, b) && rect[1] == current[1]
+            }
+            (Some(Action::Select(a, _)), Action::Select(b, _)) => {
+                a == b && self.input.editor.input.dropdown.is_none()
+            }
+            _ => false,
+        };
+        if same_group {
+            self.input.editor.input.keyboard_focus = Some(current);
+            self.input.ui.surface.renderer.pointer_focus(current);
+        }
+        same_group.then_some(point)
     }
 
     pub(super) fn button_down(
@@ -888,7 +915,7 @@ impl Interaction<'_> {
             }
             WM_MOUSEMOVE => {
                 if let Some((rect, slider)) = self.editor.input.drag {
-                    let stretched = self
+                    let slider_moved = self
                         .ui
                         .surface
                         .renderer
@@ -899,7 +926,7 @@ impl Interaction<'_> {
                     {
                         return Ok(Effect::Preview);
                     }
-                    if stretched {
+                    if slider_moved {
                         return Ok(Effect::Paint);
                     }
                 }

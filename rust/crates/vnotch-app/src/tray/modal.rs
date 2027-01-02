@@ -45,6 +45,7 @@ struct ResetExit {
 }
 
 pub(crate) struct ModalMotion {
+    pub(crate) morph: crate::menu_motion::DialogMorph,
     confirm_dim: Tween,
     confirm_pulse_start: Option<f64>,
     confirm_open: Option<f64>,
@@ -69,6 +70,7 @@ pub(crate) struct ModalMotion {
 impl Default for ModalMotion {
     fn default() -> Self {
         Self {
+            morph: Default::default(),
             confirm_dim: Tween::default(),
             confirm_pulse_start: None,
             confirm_open: None,
@@ -188,6 +190,7 @@ impl ModalMotion {
 
     pub(super) fn open_confirm(&mut self, now: f64, mode: MotionMode) {
         self.last_now = now;
+        self.morph.open(now);
         self.confirm_exit = None;
         self.confirm_open = Some(now);
         self.confirm_pulse_start = (mode != MotionMode::Reduced).then_some(now);
@@ -201,6 +204,7 @@ impl ModalMotion {
         mode: MotionMode,
     ) {
         self.last_now = now;
+        self.morph.close(now);
         self.confirm_open = None;
         self.confirm_pulse_start = None;
         self.confirm_exit = Some(ConfirmExit {
@@ -216,6 +220,7 @@ impl ModalMotion {
 
     pub(super) fn open_label(&mut self, now: f64, mode: MotionMode) {
         self.last_now = now;
+        self.morph.open(now);
         self.label_error = None;
         self.label_exit = None;
         self.label_shake = None;
@@ -225,6 +230,7 @@ impl ModalMotion {
 
     pub(super) fn close_label(&mut self, name: String, now: f64, mode: MotionMode) {
         self.last_now = now;
+        self.morph.close(now);
         self.label_start = None;
         self.label_shake = None;
         self.label_exit = Some(LabelExit {
@@ -240,6 +246,7 @@ impl ModalMotion {
 
     pub(super) fn open_reset(&mut self, now: f64) {
         self.last_now = now;
+        self.morph.open(now);
         self.label_error = None;
         self.label_shake = None;
         self.reset_exit = None;
@@ -248,6 +255,7 @@ impl ModalMotion {
 
     pub(super) fn close_reset(&mut self, text: String, now: f64) {
         self.last_now = now;
+        self.morph.close(now);
         self.reset_open = None;
         self.label_shake = None;
         self.reset_exit = Some(ResetExit {

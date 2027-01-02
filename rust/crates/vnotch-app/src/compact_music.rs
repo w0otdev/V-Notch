@@ -539,8 +539,10 @@ mod tests {
             hovered.music.as_mut().unwrap().cover_scale = 0.5;
             let entrance = compact_geometry(&hovered, island).unwrap();
             assert_eq!(entrance.cover_center, hover_geom.cover_center);
-            assert!((entrance.cover_rect[2] - 11.0 * scale).abs() < 1e-6);
-            assert!((entrance.cover_radius - hover_geom.cover_radius * 0.5).abs() < 1e-6);
+            assert!(entrance.cover_rect[2] > 11.0 * scale);
+            assert!(entrance.cover_rect[3] < 11.0 * scale);
+            assert!(entrance.cover_radius > hover_geom.cover_radius * 0.5);
+            assert!(entrance.contains_cover(entrance.cover_center));
         }
         Ok(())
     }
@@ -783,6 +785,7 @@ pub struct CompactHoverPose {
     pub width_delta: f64,
     pub height_delta: f64,
     pub cover_scale: f64,
+    cover_stretch: f64,
     pub cover_radius: f64,
     pub info_alpha: f64,
     pub marquee_x: f64,
@@ -795,6 +798,7 @@ impl Default for CompactHoverPose {
             width_delta: 0.0,
             height_delta: 0.0,
             cover_scale: 1.0,
+            cover_stretch: 0.0,
             cover_radius: 6.0,
             info_alpha: 0.0,
             marquee_x: 0.0,
@@ -804,6 +808,13 @@ impl Default for CompactHoverPose {
 }
 
 impl CompactHoverPose {
+    pub fn cover_axes(self) -> (f64, f64) {
+        (
+            self.cover_scale + self.cover_stretch,
+            self.cover_scale - self.cover_stretch,
+        )
+    }
+
     pub fn active(self) -> bool {
         self.width_delta > 1e-4
             || self.height_delta > 1e-4
@@ -893,16 +904,22 @@ pub fn compact_geometry(frame: &Frame, island: bool) -> Option<CompactGeometry> 
     let inset = if island { 12.0 } else { 8.0 };
     let hover = frame.compact_hover;
     let row_top = compact_row_top(frame, island, sy);
-    let hover_half = 11.0 * hover.cover_scale;
-    let cover_center = ((inset + hover_half) * sx, (row_top + hover_half) * sy);
-    let total_scale = hover.cover_scale * pose.cover_scale;
-    let half = 11.0 * total_scale;
-    let (half_x, half_y) = (half * sx, half * sy);
+    let (hover_x, hover_y) = hover.cover_axes();
+    let cover_center = (
+        (inset + 11.0 * hover_x) * sx,
+        (row_top + 11.0 * hover_y) * sy,
+    );
+    let (scale_x, scale_y) = crate::motion::liquid_axes(pose.cover_scale);
+    let (half_x, half_y) = (11.0 * hover_x * sx * scale_x, 11.0 * hover_y * sy * scale_y);
+    let button = crate::motion::ButtonTransform::scaled(pose.cover_scale);
     Some(CompactGeometry {
         axes,
         inset,
         cover_center,
-        cover_radius: hover.cover_radius * total_scale,
+        cover_radius: button
+            .radius(hover.cover_radius)
+            .min(11.0 * pose.cover_scale)
+            * hover_x.min(hover_y),
         cover_rect: [
             cover_center.0 - half_x,
             cover_center.1 - half_y,
@@ -1597,11 +1614,20 @@ impl Music {
         };
         let marquee_alpha = info_alpha.max(self.volume_info_alpha_at(now));
         let (marquee_x, marquee_fade) = self.hover_marquee(now, marquee_alpha, dims);
+        let (front, back) = crate::motion::liquid_progress(size_p);
+        let overshoot = size_p - size_p.clamp(0.0, 1.0);
+        let (cover_front, cover_back) = crate::motion::liquid_progress(scale_p);
+        let (_, _, radius) = crate::motion::liquid_bounds(
+            (22.0, 22.0, 6.0),
+            (22.0 * target_scale, 22.0 * target_scale, target_radius),
+            scale_p,
+        );
         CompactHoverPose {
-            width_delta: dw * size_p,
-            height_delta: dh * size_p,
+            width_delta: dw * (front + overshoot),
+            height_delta: dh * (back + overshoot),
             cover_scale: 1.0 + (target_scale - 1.0) * scale_p,
-            cover_radius: 6.0 + (target_radius - 6.0) * scale_p,
+            cover_stretch: (target_scale - 1.0) * (cover_front - cover_back) * 0.5,
+            cover_radius: radius,
             info_alpha,
             marquee_x,
             marquee_fade,

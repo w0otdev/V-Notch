@@ -1,6 +1,8 @@
 //! SpotlightWindow.xaml. Positions are relative to Shell in DIPs.
 use super::{
-    motion::{AiGlowAnim, Glide, Pose, Scalar, back_out_022, cubic_in_out, mode_pop, reveal},
+    motion::{
+        AiGlowAnim, Glide, Phase, Pose, Scalar, back_out_022, cubic_in_out, mode_pop, reveal,
+    },
     search::{Action, CollapseSnapshot, ROW, Search, VIEWPORT},
     solid_icons::{self, MorphIcon, SolidIcon},
 };
@@ -56,7 +58,6 @@ impl PinFeedback {
 
 const FLAG_SHADOW: u8 = 1;
 const FLAG_LIQUID_GLASS: u8 = 2;
-const FLAG_HIDE_GLASS_RIMS: u8 = 4;
 
 #[derive(Clone, Copy)]
 pub struct ModelFlags(u8);
@@ -94,8 +95,10 @@ pub struct ContextMenu {
     pub items: Vec<ContextItem>,
     pub focus: Option<usize>,
     pub pressed: Option<usize>,
+    pub(super) buttons: crate::motion::ButtonSprings<usize>,
     width: f64,
     motion: MenuSurfaceMotionState,
+    liquid: bool,
     highlight: Glide,
     last_frame: Option<f64>,
 }
@@ -137,10 +140,43 @@ impl ContextMenu {
             items,
             focus: None,
             pressed: None,
+            buttons: Default::default(),
             width,
             motion,
+            liquid: false,
             highlight: Glide::default(),
             last_frame,
+        }
+    }
+
+    pub(super) fn closing(self, now: f64, reduced: bool) -> Option<(Self, f64, f64)> {
+        let alpha = self.motion.opacity;
+        (self.liquid && !reduced).then_some((self, now, alpha))
+    }
+
+    pub(super) fn advance_exit(exit: &mut Option<(Self, f64, f64)>, now: f64) {
+        if let Some((menu, start, opacity)) = exit {
+            menu.motion.opacity =
+                *opacity * crate::menu_motion::menu_progress((now - *start) / 1000., true);
+            menu.sync_shape();
+            if menu.motion.opacity <= 0. {
+                *exit = None;
+            }
+        }
+    }
+
+    pub(super) fn with_glass(mut self, liquid: bool) -> Self {
+        self.liquid = liquid;
+        self.sync_shape();
+        self
+    }
+
+    fn sync_shape(&mut self) {
+        if self.liquid {
+            let [_, _, w, h] = self.raw_bounds();
+            self.motion.scale_x = mix(28. / w, 1., self.motion.opacity);
+            self.motion.scale_y = mix(28. / h, 1., self.motion.opacity);
+            self.motion.y = 0.;
         }
     }
 
@@ -190,12 +226,20 @@ impl ContextMenu {
     }
 
     pub fn moving(&self, now: f64) -> bool {
-        self.last_frame.is_some() || self.highlight.moving(now)
+        self.last_frame.is_some() || self.highlight.moving(now) || self.buttons.moving_at(now)
     }
 
     pub fn advance(&mut self, now: f64, reduced: bool) {
+        self.buttons.step(now, reduced);
         if let Some(last) = self.last_frame {
-            let settled = step_menu_surface(&mut self.motion, (now - last) / 1000., reduced);
+            let seconds = (now - last) / 1000.;
+            let settled = if self.liquid {
+                let done = crate::menu_motion::step_liquid_open(&mut self.motion, seconds, reduced);
+                self.sync_shape();
+                done
+            } else {
+                step_menu_surface(&mut self.motion, seconds, reduced)
+            };
             self.last_frame = (!settled).then_some(now);
         }
         if reduced {
@@ -208,12 +252,18 @@ impl ContextMenu {
 
     pub fn set_focus(&mut self, index: Option<usize>, now: f64, reduced: bool) {
         self.focus = index;
+        self.buttons.step(now, reduced);
+        self.buttons
+            .sync(self.focus.as_ref(), self.pressed.as_ref(), reduced);
         let rect = index.map(|i| (self.origin.1 + 5. + layout_count(i) * 32., 32.));
         self.highlight.track(rect, now, reduced);
     }
 
     pub fn set_pressed(&mut self, index: Option<usize>, now: f64, reduced: bool) {
         self.pressed = index;
+        self.buttons.step(now, reduced);
+        self.buttons
+            .sync(self.focus.as_ref(), self.pressed.as_ref(), reduced);
         let dur = if reduced { 0. } else { 110. };
         self.highlight.press(index.is_some(), now, dur);
     }
@@ -244,11 +294,18 @@ impl ContextMenu {
             bounds[2] - 2.,
             bounds[3] - 2.,
         ];
-        surface.fill(bounds, 10., [0x45, 0x49, 0x52]);
-        surface.fill(inner, 9., [24, 26, 30]);
-        draw_rim(surface, bounds, 10., (WHITE, 0.35));
+        let clip = surface.target.clip;
+        if self.liquid {
+            crate::glass::inline_menu(&mut surface.target, bounds, 10.)?;
+            surface.target.clip = crate::tray_view::clip_subrect(&surface.target, bounds);
+        } else {
+            surface.fill(bounds, 10., [0x45, 0x49, 0x52]);
+            surface.fill(inner, 9., [24, 26, 30]);
+            draw_rim(surface, bounds, 10., (WHITE, 0.35));
+        }
         self.draw_highlight(surface, accent, now);
         let res = self.draw_rows(surface);
+        surface.target.clip = clip;
         surface.target.opacity = old_op;
         res
     }
@@ -258,25 +315,29 @@ impl ContextMenu {
         if alpha <= 0.001 {
             return;
         }
-        let rect = self.project([
-            self.origin.0 + 5.,
-            self.highlight.y.value(now),
-            self.width - 10.,
-            self.highlight.height.value(now),
-        ]);
+        let (top, height, radius) = self.highlight.span(now, 6.);
+        let rect = self.project([self.origin.0 + 5., top, self.width - 10., height]);
+        let button = self
+            .focus
+            .map(|i| self.buttons.transform(&i, 0.97))
+            .unwrap_or_default();
+        let rect = button.rect(rect);
+        let radius = button.radius(radius);
         let hi = tint([24, 26, 30], accent, 30. / 255.);
         let fill = tint(hi, [54, 58, 67], 0.45 * self.highlight.pressed.value(now));
         let old = surface.target.opacity;
         surface.target.opacity = old * alpha;
-        surface.fill(rect, 6., fill);
+        surface.control_fill(rect, radius, (fill, self.liquid));
         surface.target.opacity = old;
-        draw_rim(surface, rect, 6., (WHITE, 0.3 * alpha));
+        if !self.liquid {
+            draw_rim(surface, rect, radius, (WHITE, 0.3 * alpha));
+        }
     }
 
     fn draw_rows(&self, surface: &mut Canvas<'_>) -> Result<()> {
         let sx = self.motion.scale_x;
         for (i, item) in self.items.iter().enumerate() {
-            let [x, y, w, h] = self.row_rect(i);
+            let [x, y, w, h] = self.buttons.transform(&i, 0.97).rect(self.row_rect(i));
             let old = surface.target.opacity;
             if !item.enabled {
                 surface.target.opacity = old * 0.45;
@@ -329,6 +390,8 @@ pub struct Model {
     pub menu_hover: Glide,
     pub menu_back_hover: Scalar,
     pub menu_back_press: Scalar,
+    pub header_button: crate::motion::ButtonSpring,
+    pub back_button: crate::motion::ButtonSpring,
     pub header_hover: Scalar,
     pub header_press: Scalar,
     pub mode_morph_at: Option<f64>,
@@ -345,6 +408,8 @@ pub struct Model {
     pub brand: Option<vnotch_core::spotlight::AiProvider>,
     pub provider_menu: Option<super::ai::ProviderMenu>,
     pub context_menu: Option<ContextMenu>,
+    pub(super) closing_context: Option<(ContextMenu, f64, f64)>,
+    pub(super) closing_provider: Option<(super::ai::ProviderMenu, f64, f64)>,
     pub chat_press: Option<(usize, super::ai::Button)>,
     pub chat_copied: Option<(usize, f64)>,
     pub chat_motion: super::chat_view::ChatMotion,
@@ -364,6 +429,32 @@ pub struct Model {
     pub reduced: bool,
 }
 impl Model {
+    pub(super) fn dismiss_context(&mut self, now: f64) -> bool {
+        let Some(menu) = self.context_menu.take() else {
+            return false;
+        };
+        self.closing_context = menu.closing(now, self.reduced);
+        true
+    }
+
+    pub(super) fn advance_closing_menus(&mut self, now: f64) {
+        if self.context_menu.is_some() || self.reduced || !self.liquid_glass() {
+            self.closing_context = None;
+        }
+        if self.provider_menu.is_some() || self.reduced || !self.liquid_glass() || !self.ai {
+            self.closing_provider = None;
+        }
+        ContextMenu::advance_exit(&mut self.closing_context, now);
+        if let Some((menu, start, opacity)) = &mut self.closing_provider {
+            menu.motion.opacity =
+                *opacity * crate::menu_motion::menu_progress((now - *start) / 1000., true);
+            menu.sync_shape();
+            if menu.motion.opacity <= 0. {
+                self.closing_provider = None;
+            }
+        }
+    }
+
     pub fn input_focused(&self) -> bool {
         self.focus
             && (!self.ai || self.index == usize::MAX)
@@ -389,16 +480,6 @@ impl Model {
             self.flags.0 |= FLAG_LIQUID_GLASS;
         } else {
             self.flags.0 &= !FLAG_LIQUID_GLASS;
-        }
-    }
-    pub fn hide_glass_rims(&self) -> bool {
-        self.flags.0 & FLAG_HIDE_GLASS_RIMS != 0
-    }
-    pub fn set_hide_glass_rims(&mut self, on: bool) {
-        if on {
-            self.flags.0 |= FLAG_HIDE_GLASS_RIMS;
-        } else {
-            self.flags.0 &= !FLAG_HIDE_GLASS_RIMS;
         }
     }
     pub fn collapsing(&self, now: f64) -> bool {
@@ -430,6 +511,7 @@ impl Model {
             self.menu_hover.clear();
             self.menu_back_hover.snap(0.);
             self.menu_back_press.snap(0.);
+            self.back_button = Default::default();
             self.index = 0;
             self.hover = None;
         }
@@ -437,7 +519,23 @@ impl Model {
     pub fn menu_open(&self) -> bool {
         !self.menu.is_empty() && self.menu_exit.is_none()
     }
+    fn liquid_menu_progress(&self, now: f64) -> f64 {
+        let opened = self.menu_exit.unwrap_or(now);
+        let progress = crate::menu_motion::menu_progress((opened - self.menu_at) / 1000., false);
+        self.menu_exit.map_or(progress, |exit| {
+            progress * crate::menu_motion::menu_progress((now - exit) / 1000., true)
+        })
+    }
     pub fn menu_moving(&self, now: f64) -> bool {
+        if self.liquid_glass() && !self.menu.is_empty() && !self.reduced {
+            let progress = self.liquid_menu_progress(now);
+            if self.menu_exit.is_some() {
+                return progress > 0.;
+            }
+            if progress < 1. {
+                return true;
+            }
+        }
         !self.menu.is_empty()
             && match self.menu_exit {
                 Some(start) => now - start < 270.,
@@ -452,6 +550,7 @@ impl Model {
         let dur = if self.reduced { 0. } else { 120. };
         self.menu_back_hover.set(0., now, dur);
         self.menu_back_press.set(0., now, dur);
+        self.back_button.set(false, false, (now, self.reduced));
         if self.reduced {
             self.menu.clear();
         } else {
@@ -514,6 +613,72 @@ impl Model {
         }
     }
 }
+struct ResultRows {
+    size: (f64, f64),
+    accent: Color,
+    language: String,
+    selected: Option<usize>,
+    scroll: f64,
+    published: String,
+    rows: Vec<SpotlightSearchItem>,
+    icons: Vec<Option<RgbaImage>>,
+}
+
+impl ResultRows {
+    fn settled(model: &Model, pose: Pose, now: f64) -> bool {
+        let search = &model.search;
+        pose.offset == 0.
+            && pose.content == 1.
+            && pose.height > 72.
+            && !model.ai
+            && model.menu.is_empty()
+            && model.context_menu.is_none()
+            && model.closing_context.is_none()
+            && model.morph_snapshot.is_none()
+            && model.collapse.is_none()
+            && model.failure.is_empty()
+            && model.pin_feedback.is_none()
+            && model.hover.is_none()
+            && model.result_hover.alpha.value(now) <= 0.001
+            && model.ai_glow.value(now) <= 0.001
+            && !model.partial_hint()
+            && search.status(now).is_none()
+            && (model.reduced
+                || (model.reveal_at.is_none_or(|t| now - t >= 250.)
+                    && model.mode_switch_at.is_none_or(|t| now - t >= 240.)
+                    && now - search.glide_at >= 260.
+                    && search.fade_at.is_none_or(|t| now - t >= 140.)
+                    && search.glide_fade_out.is_none_or(|(_, t)| now - t >= 100.)))
+    }
+
+    fn new(view: &View, model: &Model, pose: Pose) -> Self {
+        let search = &model.search;
+        Self {
+            size: (pose.width, pose.height),
+            accent: view.accent,
+            language: view.loc.current_language(),
+            selected: search.selected,
+            scroll: search.scroll,
+            published: search.published.clone(),
+            rows: search.rows.clone(),
+            icons: search.rows.iter().map(|row| cached_icon(model, row).cloned()).collect(),
+        }
+    }
+
+    fn matches(&self, view: &View, model: &Model, pose: Pose) -> bool {
+        let search = &model.search;
+        self.size == (pose.width, pose.height)
+            && self.selected == search.selected
+            && self.scroll == search.scroll
+            && self.accent == view.accent
+            && self.published == search.published
+            && self.rows == search.rows
+            && self.language == view.loc.current_language()
+            && self.rows.iter().zip(&self.icons)
+                .all(|(row, old)| cached_icon(model, row) == old.as_ref())
+    }
+}
+
 pub struct View {
     pub image: RgbaImage,
     pub scale: f64,
@@ -526,6 +691,7 @@ pub struct View {
     pub limit: f64,
     pub damage_bottom: u32,
     previous_bottom: u32,
+    result_rows: Option<ResultRows>,
     pub(super) glass_access: GlassAccess,
     glass: Option<crate::glass::Plate>,
 }
@@ -547,6 +713,7 @@ impl View {
             accent: SWATCHES[0].1,
             damage_bottom: 0,
             previous_bottom: 0,
+            result_rows: None,
             offset: 0.,
             limit: 620.,
             glass_access: GlassAccess::system(),
@@ -554,10 +721,60 @@ impl View {
         })
     }
     pub fn set_glass(&mut self, plate: Option<crate::glass::Plate>) {
-        self.glass = plate.filter(|_| self.glass_access == GlassAccess::Live);
+        self.glass = plate.filter(|_| self.glass_access.for_liquid_glass() == GlassAccess::Live);
     }
-    pub fn align_glass(&mut self, req: &crate::glass::worker::Request) {
+    pub(super) fn take_glass(&mut self) -> Option<crate::glass::Plate> {
+        self.glass.take()
+    }
+    pub(super) fn materialize_glass(&mut self) -> Result<()> {
         if let Some(plate) = &mut self.glass {
+            plate.materialize()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn composition(&self, model: &Model, pose: Pose) -> Option<crate::glass::ComposedGlass> {
+        if !model.liquid_glass() || self.glass_access.for_liquid_glass() != GlassAccess::Live {
+            return None;
+        }
+        let shape = crate::glass::GlassShape {
+            size: (pose.width, pose.height),
+            center_x: WIDTH * 0.5,
+            top: SHELL_TOP,
+            scale: self.scale,
+            radii: (pose.top_radius, pose.radius),
+            power: if model.glass_power > 0. { model.glass_power } else { 3. },
+        };
+        let surface = crate::glass::GlassSurface::Spotlight {
+            readability: model.glass_dark.max(pose.content),
+            fade: pose.opacity,
+        };
+        self.glass.as_ref()?.compose(shape, surface, model.enable_shadow())
+    }
+
+    fn has_composed_glass(&self, model: &Model) -> bool {
+        model.liquid_glass() && self.glass_access.for_liquid_glass() == GlassAccess::Live
+            && self.glass.as_ref().and_then(crate::glass::Plate::composition_frame).is_some()
+    }
+    pub(super) fn set_opening_glass(&mut self, plate: crate::glass::Plate) -> bool {
+        if self.glass.is_some() {
+            return false;
+        }
+        self.set_glass(Some(plate));
+        self.glass.is_some()
+    }
+    pub(super) fn align_glass(
+        &mut self,
+        req: &crate::glass::worker::Request,
+        phase: Phase,
+        reset: bool,
+    ) {
+        if phase == Phase::Exit {
+            return;
+        }
+        if reset {
+            self.set_glass(None);
+        } else if let Some(plate) = &mut self.glass {
             plate.align(req);
         }
     }
@@ -581,8 +798,20 @@ impl View {
         Ok(super::chat_view::clamp_utf16_col(text, end))
     }
     pub fn draw(&mut self, model: &Model, pose: Pose, now: f64) -> Result<()> {
+        let native = self.has_composed_glass(model);
+        let _overlay = native.then(crate::canvas::GlassOverlay::begin);
         let shell_origin = ((WIDTH - pose.width) * 0.5, SHELL_TOP);
-        let clip = self.prepare(model, pose, shell_origin);
+        let previous = self.result_rows.take();
+        let settled = native && ResultRows::settled(model, pose, now);
+        let retain = settled && previous.as_ref().is_some_and(|rows| rows.matches(self, model, pose));
+        let clip = if retain {
+            let clip = self.shell_clip(pose, shell_origin);
+            self.damage_bottom = pixel_bound(((SHELL_TOP + 72.) * self.scale).round()).min(clip.bottom);
+            self.clear_damage();
+            Clip { bottom: self.damage_bottom, ..clip }
+        } else {
+            self.prepare(model, pose, shell_origin)
+        };
         let content_origin = (shell_origin.0, SHELL_TOP + pose.offset);
         let mut frame = Frame {
             surface: Canvas {
@@ -607,11 +836,18 @@ impl View {
         self.limit = frame.header()?;
         self.offset = frame.input(self.limit)?;
         if visible {
-            frame.results()?;
+            frame.results(retain)?;
         }
         frame.draw_overlays(shell_origin)?;
-        if pose.opacity < 1. {
+        if pose.opacity < 1. && !native {
             self.fade(pose);
+        }
+        if settled {
+            self.result_rows = if retain {
+                previous
+            } else {
+                Some(ResultRows::new(self, model, pose))
+            };
         }
         Ok(())
     }
@@ -621,16 +857,15 @@ impl View {
         let bottom = pixel_bound(((y + pose.height + 25.) * scale).ceil()).min(self.image.height());
         self.damage_bottom = bottom.max(self.previous_bottom);
         self.previous_bottom = bottom;
-        let pixels = self.image.width() as usize * 4 * self.damage_bottom as usize;
-        self.image.as_mut()[..pixels].fill(0);
-        if model.liquid_glass() {
+        self.clear_damage();
+        if model.liquid_glass() && !self.has_composed_glass(model) {
             paint_glass_shell(
                 &mut self.image,
-                (self.glass_access, self.glass.as_ref()),
+                (self.glass_access.for_liquid_glass(), self.glass.as_ref()),
                 model,
                 (pose, x, y, scale),
             );
-        } else {
+        } else if !model.liquid_glass() {
             shell(
                 &mut self.image,
                 pose,
@@ -641,6 +876,16 @@ impl View {
                 draw_shell_ears(&mut self.image, pose, (x, y), (scale, model.ear_opacity));
             }
         }
+        self.shell_clip(pose, (x, y))
+    }
+
+    fn clear_damage(&mut self) {
+        let pixels = self.image.width() as usize * 4 * self.damage_bottom as usize;
+        self.image.as_mut()[..pixels].fill(0);
+    }
+
+    fn shell_clip(&self, pose: Pose, (x, y): (f64, f64)) -> Clip {
+        let scale = self.scale;
         Clip {
             left: pixel_bound(((x + 1.) * scale).round()),
             top: pixel_bound(((y + 1.) * scale).round()),
@@ -685,7 +930,7 @@ impl View {
     }
 }
 
-const SHELL_TOP: f64 = 16.;
+pub(super) const SHELL_TOP: f64 = 16.;
 struct Frame<'a> {
     surface: Canvas<'a>,
     glyphs: &'a mut Font,
@@ -718,7 +963,7 @@ impl Frame<'_> {
             .mode_morph_at
             .filter(|_| !self.model.reduced)
             .map_or(1., |t| mode_pop(self.now - t));
-        19. * pop * (1. - 0.04 * self.model.header_press.value(self.now))
+        19. * pop * self.model.header_button.scale(self.now, 0.94)
     }
 
     fn draw_mode_icon(&mut self, center: (f64, f64), size: f64) -> Result<()> {
@@ -768,7 +1013,8 @@ impl Frame<'_> {
             let hover = model.header_hover.value(self.now);
             let press = model.header_press.value(self.now);
             let style = (11., [208, 208, 216], hover, press, model.liquid_glass());
-            right -= draw_badge_state(&mut self.surface, badge, (right, 33.), style)?;
+            let transform = model.header_button.transform(self.now, 0.96);
+            right -= draw_badge_state(&mut self.surface, badge, (right, 33., transform), style)?;
             self.surface.target.opacity = pose.content;
         }
         self.draw_mode_icon((720. - 30.5, 33.), self.mode_icon_size())?;
@@ -969,7 +1215,12 @@ impl Frame<'_> {
     }
 
     fn draw_context_overlay(&mut self) -> Result<()> {
-        let Some(menu) = &self.model.context_menu else {
+        let Some(menu) = self
+            .model
+            .context_menu
+            .as_ref()
+            .or_else(|| self.model.closing_context.as_ref().map(|v| &v.0))
+        else {
             return Ok(());
         };
         let old = self.surface.target.clip;
@@ -1011,7 +1262,7 @@ impl Frame<'_> {
         self.draw_context_overlay()
     }
 
-    fn results(&mut self) -> Result<()> {
+    fn results(&mut self, retain: bool) -> Result<()> {
         let (model, now) = (self.model, self.now);
         let entering = self.entering();
         let clip = self.surface.target.clip;
@@ -1022,6 +1273,9 @@ impl Frame<'_> {
         }
         self.surface
             .control_fill([1., 65., 718., 1.], 0., ([20; 3], model.liquid_glass()));
+        if retain {
+            return Ok(());
+        }
         self.surface.target.clip.top = pixel_bound(((SHELL_TOP + 72.) * scale).round());
         if model.ai {
             self.draw_chat()?;
@@ -1166,35 +1420,42 @@ fn draw_badge(
     (right, cy): (f64, f64),
     (size, color, glass): (f32, Color, bool),
 ) -> Result<f64> {
-    draw_badge_state(c, text, (right, cy), (size, color, 0., 0., glass))
+    draw_badge_state(
+        c,
+        text,
+        (right, cy, Default::default()),
+        (size, color, 0., 0., glass),
+    )
 }
 
 fn draw_badge_state(
     canvas: &mut Canvas<'_>,
     text: &str,
-    (right, cy): (f64, f64),
+    (right, cy, button): (f64, f64, crate::motion::ButtonTransform),
     (size, color, hover, press, glass): (f32, Color, f64, f64, bool),
 ) -> Result<f64> {
     let width = canvas.font.label(text, size)?.advance / canvas.target.scale + 20.;
     let height = 9. + f64::from(size) * 1.2;
-    let rect = scale_rect(
-        [right - width, cy - height / 2., width, height],
-        1. - 0.04 * press,
-    );
+    let mut rect = button.rect([right - width, cy - height / 2., width, height]);
+    rect[0] = right + button.offset.0 - rect[2];
+    let radius = button.radius(6.);
     let [x, y, w, bh] = rect;
     let border = tint([60, 60, 70], [98, 102, 114], hover.max(press).clamp(0., 1.));
     let fill = tint(tint([34, 34, 40], [48, 51, 60], hover), [58, 62, 72], press);
     if glass {
-        canvas.glass_control(rect, 6., (fill, border));
+        canvas.glass_control(rect, radius, (fill, border));
     } else {
-        canvas.fill(rect, 6., border);
-        canvas.fill([x + 1., y + 1., w - 2., bh - 2.], 5., fill);
+        canvas.fill(rect, radius, border);
+        canvas.fill([x + 1., y + 1., w - 2., bh - 2.], radius - 1., fill);
     }
     if hover > 0.001 || press > 0.001 {
-        draw_rim(canvas, rect, 6., (WHITE, 0.55 * hover.max(press)));
+        draw_rim(canvas, rect, radius, (WHITE, 0.55 * hover.max(press)));
     }
     let ink = tint(color, WHITE, 0.35 * hover.max(press));
-    canvas.label(text, (x + w * 0.5, y + bh * 0.5), (size, ink))?;
+    let center = (x + w * 0.5, y + bh * 0.5);
+    crate::menu_motion::with_scale(canvas, center, button.scale, |canvas| {
+        canvas.label(text, center, (size, ink))
+    })?;
     Ok(width)
 }
 
@@ -1240,8 +1501,12 @@ impl Frame<'_> {
         self.selection(row_width);
         let hover_alpha = self.model.result_hover.alpha.value(self.now);
         if hover_alpha > 0.001 {
-            let y = 74. + self.model.result_hover.y.value(self.now) - search.scroll;
-            self.hover_pill([8., y, row_width, 54.], hover_alpha);
+            let (top, height, radius) = self.model.result_hover.span(self.now, 8.);
+            self.hover_pill(
+                [8., 74. + top - search.scroll, row_width, height],
+                radius,
+                hover_alpha,
+            );
         }
         if scrolling && viewport > 0. {
             self.scrollbar(viewport, extent);
@@ -1314,13 +1579,15 @@ impl Frame<'_> {
         }
     }
 
-    fn hover_pill(&mut self, rect: [f64; 4], weight: f64) {
+    fn hover_pill(&mut self, rect: [f64; 4], radius: f64, weight: f64) {
         let surface = &mut self.surface;
         let old = surface.target.opacity;
         surface.target.opacity = old * weight * 0.063;
-        surface.fill(rect, 8., WHITE);
+        surface.fill(rect, radius, WHITE);
         surface.target.opacity = old;
-        draw_rim(surface, rect, 8., (WHITE, 0.25 * weight));
+        if !self.model.liquid_glass() {
+            draw_rim(surface, rect, radius, (WHITE, 0.25 * weight));
+        }
     }
 
     fn hover(&mut self, y: f64, row_width: f64) {
@@ -1453,6 +1720,21 @@ impl Frame<'_> {
     fn panes(&self) -> (Pane, Pane) {
         use vnotch_core::foundation::math::{MotionMode, spotlight_quick_actions_motion};
         let opening = self.model.menu_open();
+        if self.model.liquid_glass() && !self.model.reduced {
+            let motion = spotlight_quick_actions_motion(true, 720., MotionMode::Normal);
+            let t = self.model.liquid_menu_progress(self.now);
+            let results = Pane {
+                dx: mix(motion.results_from_x, motion.results_to_x, t),
+                dy: -4. * t,
+                opacity: 1. - t,
+            };
+            let actions = Pane {
+                dx: mix(motion.actions_from_x, motion.actions_to_x, t),
+                dy: -8. * (1. - t),
+                opacity: t,
+            };
+            return (results, actions);
+        }
         let t = self.menu_elapsed();
         let motion = spotlight_quick_actions_motion(opening, 720., MotionMode::Normal);
         let enter = reveal(progress(t, f64::from(motion.enter_duration_ms)));
@@ -1490,7 +1772,7 @@ impl Frame<'_> {
         old: f64,
     ) -> Result<()> {
         let (model, now) = (self.model, self.now);
-        let elapsed = if model.reduced {
+        let elapsed = if model.reduced || model.liquid_glass() {
             1000.
         } else {
             now - model.menu_at - layout_count(index) * stagger
@@ -1533,8 +1815,12 @@ impl Frame<'_> {
         self.selected_action();
         let hover_alpha = self.model.menu_hover.alpha.value(self.now);
         if hover_alpha > 0.001 {
-            let top = ACTION_TOP + 1. + self.model.menu_hover.y.value(self.now);
-            self.hover_pill([10., top, 700., ACTION_ROW - 2.], hover_alpha);
+            let (top, height, radius) = self.model.menu_hover.span(self.now, 8.);
+            self.hover_pill(
+                [10., ACTION_TOP + 1. + top, 700., height],
+                radius,
+                hover_alpha,
+            );
         }
         let timing = (
             f64::from(motion.stagger_step_ms),
@@ -1554,20 +1840,24 @@ impl Frame<'_> {
             self.model.menu_back_press.value(self.now),
         );
         let surface = &mut self.surface;
+        let transform = self.model.back_button.transform(self.now, 0.94);
         if bh > 0.001 || bp > 0.001 {
-            let rect = scale_rect([15., 78., 32., 32.], 1. - 0.06 * bp);
+            let rect = transform.rect([15., 78., 32., 32.]);
             let old = surface.target.opacity;
             let bg = tint([41, 44, 51], [54, 58, 67], bp);
             surface.target.opacity = old * bh.max(bp);
-            surface.control_fill(rect, 8., (bg, self.model.liquid_glass()));
+            let radius = transform.radius(8.);
+            surface.control_fill(rect, radius, (bg, self.model.liquid_glass()));
             surface.target.opacity = old;
-            draw_rim(surface, rect, 8., (WHITE, 0.45 * bh.max(bp)));
+            if !self.model.liquid_glass() {
+                draw_rim(surface, rect, radius, (WHITE, 0.45 * bh.max(bp)));
+            }
         }
         let size = 11. - 0.66 * f32::from(crate::render::byte(bp * 100.)) / 100.;
         let ink = tint([212, 215, 222], WHITE, 0.3 * bh.max(bp));
         surface
             .with_font(self.glyphs)
-            .label("\u{e72b}", (31., 94.), (size, ink))
+            .label("\u{e72b}", transform.point((31., 94.)), (size, ink))
     }
 
     fn heading(&mut self, row: &SpotlightSearchItem) -> Result<()> {
@@ -1757,10 +2047,7 @@ fn action_icon_weight(model: &Model, index: usize, now: f64) -> f64 {
     }
 }
 
-pub(super) fn scale_rect([x, y, w, h]: [f64; 4], scale: f64) -> [f64; 4] {
-    let (sw, sh) = (w * scale, h * scale);
-    [x + (w - sw) * 0.5, y + (h - sh) * 0.5, sw, sh]
-}
+pub(super) use crate::dialogs::scaled_rect as scale_rect;
 
 pub(super) fn rrect_sdf((px, py): (f64, f64), [l, t, r, b]: [f64; 4], rad: f64) -> f64 {
     let dx = (l + rad - px).max(px - r + rad);
@@ -2314,8 +2601,9 @@ fn paint_glass_pixel(
     paint: &GlassPaint,
 ) {
     let [r, g, b, alpha] = paint.fill.unwrap_or(*px);
-    let mut rgb = [r, g, b].map(|v| f64::from(v) * (1. - paint.shade));
-    let mut a = mix(f64::from(alpha), 255., paint.shade);
+    let shade = paint.shade * (1. - edge) * crate::glass::bright_pixel_weight([r, g, b]);
+    let mut rgb = [r, g, b].map(|v| f64::from(v) * (1. - shade));
+    let mut a = mix(f64::from(alpha), 255., shade);
     if edge > 0. {
         let amount = edge * paint.rim_opacity;
         for (ch, ink) in rgb.iter_mut().zip(paint.rim) {
@@ -2388,7 +2676,7 @@ fn paint_glass_shell(
     (pose, x, y, scale): (Pose, f64, f64, f64),
 ) {
     let mut paint = GlassPaint {
-        fill: Some([11, 14, 18, 255]),
+        fill: None,
         shade: 0.,
         rim: WHITE,
         rim_opacity: 0.,
@@ -2401,9 +2689,7 @@ fn paint_glass_shell(
     } else if access == GlassAccess::Live
         && let Some(p) = plate
     {
-        paint.fill = None;
         paint.shade = p.reading_shade() * model.glass_dark.max(pose.content).clamp(0., 1.);
-        paint.rim_opacity = if model.hide_glass_rims() { 0. } else { 0.28 };
         p.paint_at(
             image,
             (pose.width, pose.height),
@@ -2522,6 +2808,39 @@ fn shell(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_glass_results_track_icon_pixels_text_and_transitions() -> Result<()> {
+        let mut view = View::new(192, "en")?;
+        let mut model = Model::default();
+        model.set_liquid_glass(true);
+        let generation = model.search.begin("app".into(), 0.);
+        let app = SpotlightSearchItem::new("a", SpotlightResultKind::Application, "App", r"C:\\App.exe");
+        model.search.publish((generation, vec![app]), Some(SearchCompleteness::Complete), 10.);
+        let pose = Pose { height: model.height(600.), ..Pose::default() };
+        let icon = RgbaImage::from_pixel(16, 16, image::Rgba([20, 210, 80, 255]));
+        model.icons.insert(r"C:\\App.exe".into(), icon);
+        let rows = ResultRows::new(&view, &model, pose);
+        assert!(ResultRows::settled(&model, pose, 600.));
+        model.selection = (1, 2);
+        assert!(rows.matches(&view, &model, pose));
+        model.search.rows[0].title.push('2');
+        assert!(!rows.matches(&view, &model, pose));
+        model.search.rows[0].title.pop();
+        model.icons.get_mut(r"C:\\App.exe").unwrap().get_pixel_mut(5, 6)[0] ^= 1;
+        assert!(!rows.matches(&view, &model, pose));
+        let rows = ResultRows::new(&view, &model, pose);
+        model.search.scroll = 10.;
+        assert!(!rows.matches(&view, &model, pose));
+        model.search.scroll = 0.;
+        view.accent[1] ^= 1;
+        assert!(!rows.matches(&view, &model, pose));
+        model.search.snap_after_scroll(570.);
+        assert!(!ResultRows::settled(&model, pose, 600.));
+        model.show_menu(900.);
+        assert!(!ResultRows::settled(&model, pose, 1600.));
+        Ok(())
+    }
 
     #[test]
     fn rim_and_clipped_accent_bar_never_protrude_past_rounded_corners() -> Result<()> {
@@ -2734,6 +3053,19 @@ mod tests {
     }
 
     #[test]
+    fn liquid_quick_actions_reverse_from_the_visible_progress() {
+        let mut model = Model::default();
+        model.set_liquid_glass(true);
+        model.menu_at = 20.;
+        let partial = model.liquid_menu_progress(80.);
+        assert!(partial > 0. && partial < 1.);
+        model.close_menu(80.);
+        assert_eq!(model.liquid_menu_progress(80.), partial);
+        assert!(model.liquid_menu_progress(110.) < partial);
+        assert_eq!(model.liquid_menu_progress(2100.), 0.);
+    }
+
+    #[test]
     fn quick_actions_align_row_zero_and_context_menu_honors_reduced() {
         let mut model = Model::default();
         let g = model.search.begin("a".into(), 0.);
@@ -2817,6 +3149,75 @@ mod tests {
         Ok(())
     }
 
+    fn glass_plate(pose: Pose, opacity: f64) -> Result<crate::glass::Plate> {
+        let config = vnotch_core::settings::LiquidGlassConfig {
+            use_gpu_refraction: true,
+            opacity,
+            ..Default::default()
+        };
+        let plan = crate::glass::Plan::new(
+            &crate::motion::Frame {
+                width: pose.width,
+                height: pose.height,
+                radius: pose.radius,
+                ..Default::default()
+            },
+            &config,
+            crate::glass::Placement {
+                scale: 1.,
+                center: (960, 0),
+                desktop: (0, 0, 1920, 1080),
+                island: true,
+            },
+        )?;
+        crate::glass::Plate::synthetic_for_test(&plan, &config, true)
+    }
+
+    #[test]
+    fn spotlight_uses_notch_glass_only_until_its_first_frame() -> Result<()> {
+        let mut view = View::new(96, "en")?;
+        let mut model = Model::default();
+        model.set_liquid_glass(true);
+        let pose = Pose::default();
+        let origin = ((WIDTH - pose.width) * 0.5, SHELL_TOP);
+        let center = (
+            pixel_bound(WIDTH * 0.5),
+            pixel_bound(SHELL_TOP + pose.height * 0.5),
+        );
+        let notch = Pose {
+            width: 200.,
+            height: 32.,
+            ..pose
+        };
+        assert!(view.set_opening_glass(glass_plate(notch, 1.)?));
+        view.prepare(&model, pose, origin);
+        let pixel = view.image.get_pixel(center.0, center.1).0;
+        assert_eq!(pixel[3], 255);
+        assert!(pixel[0] > 0);
+        view.set_glass(Some(glass_plate(pose, 0.)?));
+        assert!(!view.set_opening_glass(glass_plate(notch, 1.)?));
+        view.prepare(&model, pose, origin);
+        assert_eq!(view.image.get_pixel(center.0, center.1).0, [0; 4]);
+        Ok(())
+    }
+
+    #[test]
+    fn spotlight_accepts_the_actual_plate_when_windows_transparency_is_off() -> Result<()> {
+        let mut view = View::new(96, "en")?;
+        view.glass_access = crate::glass::GlassAccess::Opaque;
+        let mut model = Model::default();
+        model.set_liquid_glass(true);
+        let pose = Pose::default();
+        view.set_glass(Some(glass_plate(pose, 1.)?));
+        let x = (WIDTH - pose.width) * 0.5;
+        view.prepare(&model, pose, (x, SHELL_TOP));
+        let pixel = view
+            .image
+            .get_pixel(pixel_bound(x + 220.), pixel_bound(SHELL_TOP + 33.));
+        assert!(pixel[0] > 140 && pixel[2] > 160);
+        Ok(())
+    }
+
     #[test]
     fn glass_accessibility_fills_spotlight_even_with_a_transparent_preset() -> Result<()> {
         let mut view = View::new(96, "en")?;
@@ -2837,11 +3238,11 @@ mod tests {
             view.image.get_pixel(center, pixel_bound(SHELL_TOP + 45.)).0,
             [fill[0], fill[1], fill[2], 255]
         );
-        view.glass_access = crate::glass::GlassAccess::Opaque;
+        view.glass_access = crate::glass::GlassAccess::Live;
         view.prepare(&model, pose, ((WIDTH - pose.width) * 0.5, SHELL_TOP));
         assert_eq!(
-            view.image.get_pixel(center, pixel_bound(SHELL_TOP + 45.))[3],
-            255
+            view.image.get_pixel(center, pixel_bound(SHELL_TOP + 45.)).0,
+            [0; 4]
         );
         Ok(())
     }

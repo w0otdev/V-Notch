@@ -895,7 +895,18 @@ fn hidden_search_routes_utf16_navigation_delete_drag_and_escape() -> Result<()> 
     assert!(dialog.editor.input.pending_query.is_none());
     assert_eq!(dialog.editor.input.query, "bluetooth");
     assert!(matches!(
-        dialog.work.models.model_progress(&mut dialog.editor, 30),
+        dialog
+            .work
+            .models
+            .model_progress(&mut dialog.editor, 30, true),
+        Effect::Paint
+    ));
+    assert_eq!(dialog.editor.model.downloaded_bytes, 0);
+    assert!(matches!(
+        dialog
+            .work
+            .models
+            .model_progress(&mut dialog.editor, 30, false),
         Effect::Paint
     ));
     assert!(!dialog.editor.input.search);
@@ -1132,12 +1143,62 @@ fn synchronous_ime_messages_post_start_and_end_to_dialog_queue() -> Result<()> {
 }
 
 #[test]
-fn unfocusing_a_shortcut_still_allows_the_same_press_to_move_the_dialog() {
+fn recording_routes_registered_keys_and_ignores_text_repeats_and_focus_loss() -> Result<()> {
+    use crate::tray_hotkey::Shortcut;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_HOTKEY, WM_SYSKEYDOWN};
+    let root = std::env::temp_dir().join(format!("VNotch-Record-{}", std::process::id()));
+    let (store, _) = crate::settings::Preferences::open_at(&root.join("settings.json"))?;
+    let view = super::super::MainView::new(crate::Layout {
+        island: false,
+        widget: true,
+    })?;
+    let owner = create(ptr::null_mut(), POINT::default())?;
+    let mut dialog = Dialog::new(owner, &view, (Section::Behavior, None), true)?;
+    dialog.editor.edit(Action::Record(Shortcut::Collapse), 0.0);
+    let mut msg = MSG {
+        hwnd: dialog.hwnd,
+        message: WM_CHAR,
+        wParam: 22,
+        ..Default::default()
+    };
+    assert!(matches!(
+        dialog.messages().event(&msg, &store, &view)?,
+        Effect::None
+    ));
+    msg.message = WM_SYSKEYDOWN;
+    msg.wParam = usize::from(VK_UP);
+    msg.lParam = 1 << 30;
+    assert!(matches!(
+        dialog.messages().event(&msg, &store, &view)?,
+        Effect::None
+    ));
+    msg.message = WM_HOTKEY;
+    msg.lParam = (0x49 << 16) | 7;
+    assert!(matches!(
+        dialog.messages().event(&msg, &store, &view)?,
+        Effect::RecordHotkey(7, 0x49)
+    ));
+    msg.message = WM_KILLFOCUS;
+    dialog.messages().event(&msg, &store, &view)?;
+    assert!(dialog.editor.input.recording.is_none());
+    assert!(dialog.editor.data.collapse_hotkey.is_empty());
+    drop(dialog);
+    drop(store);
+    // SAFETY: This test thread owns the hidden parent window.
+    unsafe { DestroyWindow(owner) };
+    if root.exists() {
+        std::fs::remove_dir_all(root)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn unfocusing_an_entry_still_allows_the_same_press_to_move_the_dialog() {
     use crate::settings_editor::Entry;
-    let mut entry = Some(Entry::ClipboardHotkey);
+    let mut entry = Some(Entry::Youtube);
     assert!(background_press(&mut entry, 23.0).drag);
     assert!(entry.is_none());
-    entry = Some(Entry::ClipboardHotkey);
+    entry = Some(Entry::Youtube);
     let effect = background_press(&mut entry, 125.0);
     assert!(effect.drag && effect.repaint);
     assert!(entry.is_none());

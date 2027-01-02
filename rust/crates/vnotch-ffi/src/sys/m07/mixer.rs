@@ -245,6 +245,14 @@ fn acquire_capture_volume() -> Result<(SendEndpointVolume, u64), i32> {
         }
     }
     let _com = ComMtaGuard::enter();
+    let wrapped = SendEndpointVolume(default_capture_volume()?);
+    let mut cache = CAPTURE_CACHE.lock();
+    cache.tick = now;
+    cache.volume = Some(wrapped.clone());
+    Ok((wrapped, now))
+}
+
+fn default_capture_volume() -> Result<IAudioEndpointVolume, i32> {
     // SAFETY: Standard CoreAudio capture endpoint activation outside cache lock.
     let enumerator: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
@@ -253,13 +261,27 @@ fn acquire_capture_volume() -> Result<(SendEndpointVolume, u64), i32> {
     let dev: IMMDevice = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eMultimedia) }
         .map_err(|e| e.code().0)?;
     // SAFETY: `IAudioEndpointVolume` activation on live `IMMDevice`.
-    let vol: IAudioEndpointVolume =
-        unsafe { dev.Activate(CLSCTX_ALL, None) }.map_err(|e| e.code().0)?;
-    let wrapped = SendEndpointVolume(vol);
-    let mut cache = CAPTURE_CACHE.lock();
-    cache.tick = now;
-    cache.volume = Some(wrapped.clone());
-    Ok((wrapped, now))
+    unsafe { dev.Activate(CLSCTX_ALL, None) }.map_err(|e| e.code().0)
+}
+
+/// Toggles mute on the current default microphone without changing its gain.
+///
+/// # Errors
+/// Returns the capture endpoint's failure code.
+pub fn capture_volume_toggle_mute() -> Result<(), i32> {
+    static TOGGLE: Mutex<()> = Mutex::new(());
+    let _lock = TOGGLE.lock();
+    let _com = ComMtaGuard::enter();
+    let volume = default_capture_volume()?;
+    // SAFETY: Both calls use the same live capture endpoint within this COM apartment.
+    unsafe {
+        let muted = volume.GetMute().map_err(|e| e.code().0)?.as_bool();
+        volume
+            .SetMute(!muted, std::ptr::null())
+            .map_err(|e| e.code().0)?;
+    }
+    capture_volume_invalidate();
+    Ok(())
 }
 
 fn invalidate_capture_volume_if_tick(used_tick: u64) {

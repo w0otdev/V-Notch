@@ -205,9 +205,34 @@ impl Camera {
             })
     }
 
+    pub fn hold(&mut self, point: (f64, f64), now: f64, reduced: bool) {
+        self.set_reduced(reduced);
+        if !self.switching() {
+            self.bounce.hold(now, 0.94, reduced);
+            self.bounce.drag(point);
+        }
+    }
+
+    pub fn drag(&mut self, point: (f64, f64)) -> bool {
+        self.bounce.drag(point)
+    }
+
+    pub fn release(&mut self, now: f64) {
+        self.bounce.release(now);
+    }
+
+    pub fn overlay_transform(&self, now: f64) -> crate::motion::ButtonTransform {
+        let lift = if self.failed { 0.06 } else { 0.08 };
+        crate::motion::ButtonTransform {
+            scale: self.bounce.scale(now, 1.0 + lift * self.hover.spring(now)),
+            offset: self.bounce.offset(now),
+        }
+    }
+
     pub fn trigger_press(&mut self, now: f64, reduced: bool) {
         self.set_reduced(reduced);
         if self.switching() {
+            self.release(now);
             return;
         }
         self.bounce.trigger(now, 0.94, reduced);

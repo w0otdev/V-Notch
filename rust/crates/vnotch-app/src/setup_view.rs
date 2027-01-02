@@ -3,7 +3,7 @@ use super::{CANCEL, Control, Wizard};
 use crate::Result;
 use crate::canvas::{Canvas, Color, Rect, WHITE, layout_count, pixel_bound, tint};
 use crate::changelog::text::Document;
-use crate::dialogs::{ButtonMotion, canvas, glass_button_lit, inside, pixels, scaled_rect};
+use crate::dialogs::{ButtonMotion, canvas, glass_button_lit, inside, pixels};
 use crate::menu_motion::draw_curved_rim;
 use crate::motion::{exponential, progress};
 use crate::onboarding::LANGUAGES;
@@ -135,8 +135,11 @@ impl SetupView {
             .map(|(_, control)| *control)
     }
     pub fn content_point(&self, (x, y): (f64, f64)) -> (f64, f64) {
-        let origin = self.zoom_origin(self.zoom);
-        (x / self.zoom - origin.0, y / self.zoom - origin.1)
+        let (sx, sy) = crate::motion::liquid_axes(self.zoom);
+        (
+            (x - self.width * 0.5) / sx + self.width * 0.5,
+            (y - self.height * 0.5) / sy + self.height * 0.5,
+        )
     }
     pub fn size(&self) -> (f64, f64) {
         (self.width, self.height)
@@ -348,13 +351,6 @@ impl SetupView {
         }
     }
 
-    fn zoom_origin(&self, zoom: f64) -> (f64, f64) {
-        (
-            self.width * (1.0 / zoom - 1.0) / 2.0,
-            self.height * (1.0 / zoom - 1.0) / 2.0,
-        )
-    }
-
     pub fn draw(&mut self, wizard: &mut Wizard) -> Result<()> {
         self.hits.clear();
         self.image.fill(0);
@@ -377,11 +373,17 @@ impl SetupView {
             let result = self.render_page(wizard, (self.scale, (0.0, 0.0)));
             std::mem::swap(&mut self.image, &mut self.entrance_buf);
             self.max_scroll = result?;
+            let (sx, sy) = crate::motion::liquid_axes(zoom);
             let offset = (
-                f64::from(w) * (1.0 - zoom) * 0.5,
-                f64::from(h) * (1.0 - zoom) * 0.5,
+                f64::from(w) * (1.0 - sx) * 0.5,
+                f64::from(h) * (1.0 - sy) * 0.5,
             );
-            crate::dialogs::scale_layer(&self.entrance_buf, &mut self.image, (zoom, offset), |p| p);
+            crate::dialogs::scale_layer(
+                &self.entrance_buf,
+                &mut self.image,
+                ((sx, sy), offset),
+                |p| p,
+            );
         } else {
             self.max_scroll = self.render_page(wizard, (self.scale, (0.0, 0.0)))?;
         }
@@ -549,18 +551,21 @@ impl Page<'_> {
         let close_motion = self.w.control_motion(Control::Close);
         let close_hot = close_motion.hover_alpha().max(close_motion.press_alpha());
         let close_color = tint([153; 3], [255, 59, 48], close_hot);
-        let close_scale = self.w.close_scale();
+        let close = crate::motion::ButtonTransform {
+            scale: self.w.close_scale(),
+            offset: close_motion.offset(),
+        };
         draw_scaled_label(
             &mut self.c,
             "✕",
-            (width - 26.0, 29.0),
-            (16.0, close_scale, close_color),
+            close.point((width - 26.0, 29.0)),
+            (16.0, close.scale, close_color),
         )?;
         if self.w.focus == Some(Control::Close) {
             draw_curved_rim(
                 &mut self.c,
-                [width - 42.0, 13.0, 32.0, 32.0],
-                (8.0, 1.25),
+                close.rect([width - 42.0, 13.0, 32.0, 32.0]),
+                (close.radius(8.0), 1.25),
                 (WHITE, 0.70),
             );
         }
@@ -778,12 +783,15 @@ impl Page<'_> {
         let focused = self.w.focus == Some(id) && !disabled;
         self.c.target.opacity = alpha;
         let mut label = Ok(());
-        self.c.group(rect, |c| {
-            glass_button_lit(c, rect, role.color(motion), motion.hover_alpha());
+        let button = motion.spring.transform(motion.now, 0.96);
+        let center = button.point((end - size / 2.0, height - 33.757));
+        let drawn = button.rect(rect);
+        self.c.group(drawn, |c| {
+            glass_button_lit(c, drawn, role.color(motion), motion.hover_alpha());
             if focused {
-                draw_curved_rim(c, rect, (rect[3] * 0.5, 1.5), ([112, 184, 255], 0.92));
+                draw_curved_rim(c, drawn, (drawn[3] * 0.5, 1.5), ([112, 184, 255], 0.92));
             }
-            label = c.label(&value, (end - size / 2.0, height - 33.757), (13.0, ink));
+            label = draw_scaled_label(c, &value, center, (13.0, button.scale, ink));
         });
         label?;
         if !disabled && !self.w.transitioning() && alpha > 0.0 {
@@ -840,7 +848,14 @@ impl Page<'_> {
 }
 
 impl Page<'_> {
-    fn language_tile(&mut self, index: usize, rect: Rect, (selection, zoom): (f64, f64)) {
+    fn language_tile(
+        &mut self,
+        index: usize,
+        rect: Rect,
+        (selection, button): (f64, crate::motion::ButtonTransform),
+    ) {
+        let zoom = button.scale;
+        let radius = button.radius(16.0);
         let id = Control::Language(index);
         let hover = self.w.language_hover(index);
         let [x, y, width, height] = rect;
@@ -851,17 +866,17 @@ impl Page<'_> {
         );
         let border = tint([45, 45, 49], WHITE, selection);
         let pad = 1.5 * zoom;
-        self.c.fill([x, y, width, height], 16.0 * zoom, border);
+        self.c.fill(rect, radius, border);
         self.c.fill(
             [x + pad, y + pad, width - 2.0 * pad, height - 2.0 * pad],
-            14.5 * zoom,
+            radius - pad,
             bg,
         );
         if self.w.focus == Some(id) {
             draw_curved_rim(
                 &mut self.c,
                 [x, y, width, height],
-                (16.0 * zoom, 1.5),
+                (radius, 1.5),
                 ([112, 184, 255], 0.92),
             );
         }
@@ -921,9 +936,11 @@ impl Page<'_> {
         let id = Control::Language(index);
         let rect = [self.x, y, self.width - 21.0, ROW_HEIGHT];
         let pose = self.w.language_pose(index);
-        let zoom = pose.scale;
-        let tile = scaled_rect(rect, zoom);
-        self.language_tile(index, tile, (pose.selection, zoom));
+        let mut button = self.w.motion.language_buttons.transform(&index, 0.98);
+        button.scale *= pose.scale;
+        let zoom = button.scale;
+        let tile = button.rect(rect);
+        self.language_tile(index, tile, (pose.selection, button));
         let [tx, ty, tw, _] = tile;
         asset_clipped_circle(
             &mut self.c,
@@ -1012,7 +1029,9 @@ impl Page<'_> {
         };
         let check = self.w.check_progress(id);
         let focused = enabled && self.w.focus == Some(id);
-        let [bx, by, bw, bh] = scaled_rect([x, y, 20.0, 20.0], motion.scale(0.94));
+        let button = motion.spring.transform(motion.now, 0.94);
+        let [bx, by, bw, bh] = button.rect([x, y, 20.0, 20.0]);
+        let radius = button.radius(5.0);
         let off_border = tint([70, 70, 78], [108, 108, 120], motion.hover_alpha());
         let on_fill = tint([10, 132, 255], [45, 155, 255], motion.hover_alpha());
         let border = if focused {
@@ -1025,12 +1044,20 @@ impl Page<'_> {
         if !enabled {
             self.c.target.opacity *= 0.4;
         }
-        self.c.fill([bx, by, bw, bh], 5.0, border);
-        self.c
-            .fill([bx + 1.0, by + 1.0, bw - 2.0, bh - 2.0], 4.0, inner);
+        self.c.fill([bx, by, bw, bh], radius, border);
+        self.c.fill(
+            [bx + 1.0, by + 1.0, bw - 2.0, bh - 2.0],
+            radius - 1.0,
+            inner,
+        );
         if focused {
             let rim = [bx - 1.5, by - 1.5, bw + 3.0, bh + 3.0];
-            draw_curved_rim(&mut self.c, rim, (6.5, 1.25), ([112, 184, 255], 0.85));
+            draw_curved_rim(
+                &mut self.c,
+                rim,
+                (radius + 1.5, 1.25),
+                ([112, 184, 255], 0.85),
+            );
         }
         if check > 0.01 {
             draw_check_stroke(&mut self.c, [bx, by, bw, bh], check);
@@ -1439,14 +1466,17 @@ impl Page<'_> {
             [0, 108, 214],
             motion.press_alpha(),
         );
+        let button = motion.spring.transform(motion.now, 0.96);
+        let browse = button.rect(browse);
         glass_button_lit(&mut self.c, browse, color, motion.hover_alpha());
         if self.w.focus == Some(Control::Browse) {
             draw_curved_rim(&mut self.c, browse, (browse[3] * 0.5, 1.5), (WHITE, 0.78));
         }
-        self.c.label(
+        draw_scaled_label(
+            &mut self.c,
             label,
             (browse[0] + browse[2] * 0.5, browse[1] + browse[3] * 0.5),
-            (13.0, WHITE),
+            (13.0, button.scale, WHITE),
         )
     }
 

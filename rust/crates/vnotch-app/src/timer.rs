@@ -24,10 +24,12 @@ mod tests {
         let mut timer = Timer::default();
         timer.pointer_down(Control::Play, (100.0, 0), false)?;
         assert!(!timer.state().is_running);
+        assert!(timer.pose(145.0).play_scale < 1.0);
         timer.pointer_up(Some(Control::Reset), (150.0, 500_000), false)?;
         assert!(!timer.state().is_running);
-        timer.pointer_down(Control::Play, (200.0, 1_000_000), false)?;
-        timer.pointer_up(Some(Control::Play), (250.0, 1_500_000), false)?;
+        assert!(timer.pose(248.0).play_scale > 1.0);
+        timer.pointer_down(Control::Play, (250.0, 1_000_000), false)?;
+        timer.pointer_up(Some(Control::Play), (290.0, 1_500_000), false)?;
         assert!(timer.state().is_running);
         timer.pointer_down(Control::Reset, (300.0, 2_000_000), false)?;
         timer.pointer_up(None, (350.0, 2_500_000), false)?;
@@ -46,7 +48,7 @@ mod tests {
         assert_eq!(timer.noise.playing_kind, initial);
         timer.pointer_up(None, (100.0, 1_000_000), false)?;
         assert_eq!(timer.noise.playing_kind, initial);
-        assert_eq!(timer.pose(300.0).extra.chip_opacity[1], 1.0);
+        assert_eq!(timer.pose(320.0).extra.chip_opacity[1], 1.0);
         assert!(timer.session.is_none());
         Ok(())
     }
@@ -55,11 +57,14 @@ mod tests {
     fn leaving_ambient_controls_releases_their_visual_hold() -> Result<(), VnCoreError> {
         let mut timer = Timer::default();
         timer.pointer_down(Control::Noise(0), (0.0, 0), false)?;
+        timer.drag_button((55.0, 315.0));
+        timer.drag_button((75.0, 315.0));
+        assert!(timer.pose(90.0).chip_offset[0].0 > 0.0);
         timer.hover(None, 100.0, false);
-        assert_eq!(timer.pose(300.0).extra.chip_opacity[0], 1.0);
+        assert_eq!(timer.pose(325.0).extra.chip_opacity[0], 1.0);
         timer.pointer_up(None, (310.0, 0), false)?;
         timer.pointer_down(Control::Mute, (320.0, 0), false)?;
-        assert!((timer.pose(405.0).speaker_scale - 0.88).abs() < 1e-6);
+        assert!((0.88..0.90).contains(&timer.pose(405.0).speaker_scale));
         timer.hover(None, 420.0, false);
         timer.pointer_up(None, (440.0, 0), false)?;
         assert_eq!(timer.pose(640.0).speaker_scale, 1.0);
@@ -330,7 +335,7 @@ mod tests {
         timer
             .press_at(Control::Noise(1), (100.0, 0), false)
             .unwrap();
-        let held = timer.pose(300.0);
+        let held = timer.pose(320.0);
         assert!((held.extra.chip_opacity[1] - 0.82).abs() < 1e-6);
         assert!((held.chip_scale[1] - 0.93).abs() < 1e-6);
         assert!(timer.chip_pulse_overlay(170.0) > 0.1);
@@ -468,6 +473,10 @@ impl Default for TimerExtraPose {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TimerPose {
     pub reset_scale: f64,
+    pub reset_offset: (f64, f64),
+    pub play_offset: (f64, f64),
+    pub step_buttons: [crate::motion::ButtonTransform; 2],
+    pub sync_button: crate::motion::ButtonTransform,
     pub reset_hover: f64,
     pub play_scale: f64,
     pub play_hover: f64,
@@ -485,11 +494,13 @@ pub struct TimerPose {
     pub shake_x: f64,
     pub chip_hover: [f64; NOISE_KIND_COUNT],
     pub chip_scale: [f64; NOISE_KIND_COUNT],
+    pub chip_offset: [(f64, f64); NOISE_KIND_COUNT],
     pub chip_pill_x: Option<f64>,
     pub chip_pill_alpha: f64,
     pub chip_pill_scale: (f64, f64),
     pub speaker_hover: f64,
     pub speaker_scale: f64,
+    pub speaker_offset: (f64, f64),
     pub mute_morph: f64,
     pub vol_fill: f64,
     pub vol_hover: f64,
@@ -503,6 +514,10 @@ impl Default for TimerPose {
     fn default() -> Self {
         Self {
             reset_scale: 1.0,
+            reset_offset: (0.0, 0.0),
+            play_offset: (0.0, 0.0),
+            step_buttons: Default::default(),
+            sync_button: Default::default(),
             reset_hover: 0.0,
             play_scale: 1.0,
             play_hover: 0.0,
@@ -520,11 +535,13 @@ impl Default for TimerPose {
             shake_x: 0.0,
             chip_hover: [0.0; NOISE_KIND_COUNT],
             chip_scale: [1.0; NOISE_KIND_COUNT],
+            chip_offset: [(0.0, 0.0); NOISE_KIND_COUNT],
             chip_pill_x: None,
             chip_pill_alpha: 0.0,
             chip_pill_scale: (1.0, 1.0),
             speaker_hover: 0.0,
             speaker_scale: 1.0,
+            speaker_offset: (0.0, 0.0),
             mute_morph: 0.0,
             vol_fill: f64::from(DEFAULT_NOISE_VOLUME),
             vol_hover: 0.0,
@@ -538,13 +555,13 @@ impl Default for TimerPose {
 
 struct AmbientAnim {
     chip_hover: [HoverFade; NOISE_KIND_COUNT],
-    chip_hold: [ValueTween; NOISE_KIND_COUNT],
+    chip_hold: [PressBounce; NOISE_KIND_COUNT],
     chip_pill_x: ValueTween,
     chip_pill_alpha: HoverFade,
     chip_pill_morph: Option<(f64, f64, bool)>,
     chip_pulse_start: Option<f64>,
     speaker_hover: HoverFade,
-    speaker_hold: ValueTween,
+    speaker_hold: PressBounce,
     mute_morph: ValueTween,
     mute_pop: Option<f64>,
     vol_fill: ValueTween,
@@ -559,13 +576,13 @@ impl Default for AmbientAnim {
     fn default() -> Self {
         Self {
             chip_hover: [HoverFade::default(); NOISE_KIND_COUNT],
-            chip_hold: [ValueTween::snap(0.0, Curve::CubicOut); NOISE_KIND_COUNT],
+            chip_hold: Default::default(),
             chip_pill_x: ValueTween::snap(22.0, Curve::ExpOut6),
             chip_pill_alpha: HoverFade::default(),
             chip_pill_morph: None,
             chip_pulse_start: None,
             speaker_hover: HoverFade::default(),
-            speaker_hold: ValueTween::snap(0.0, Curve::CubicOut),
+            speaker_hold: PressBounce::default(),
             mute_morph: ValueTween::snap(0.0, Curve::QuadInOut),
             mute_pop: None,
             vol_fill: ValueTween::snap(f64::from(DEFAULT_NOISE_VOLUME), Curve::CubicOut),
@@ -588,6 +605,8 @@ struct TimerAnim {
     play_morph: ValueTween,
     step_alpha: ValueTween,
     step_hover: [HoverFade; 2],
+    step_buttons: [crate::motion::ButtonSpring; 2],
+    sync_button: crate::motion::ButtonSpring,
     step_flash: [Option<f64>; 2],
     progress: ValueTween,
     dot_alpha: ValueTween,
@@ -614,6 +633,8 @@ impl Default for TimerAnim {
             play_morph: ValueTween::snap(0.0, Curve::QuadInOut),
             step_alpha: ValueTween::snap(1.0, Curve::CubicOut),
             step_hover: [HoverFade::default(); 2],
+            step_buttons: Default::default(),
+            sync_button: Default::default(),
             step_flash: [None; 2],
             progress: ValueTween::snap(0.0, Curve::ExpOut6),
             dot_alpha: ValueTween::snap(0.0, Curve::CubicOut),
@@ -966,8 +987,12 @@ impl Timer {
         self.exiting_input = None;
         self.invalid = false;
         self.anim.carousel = None;
-        self.anim.ambient.chip_hold = [ValueTween::snap(0.0, Curve::CubicOut); NOISE_KIND_COUNT];
-        self.anim.ambient.speaker_hold = ValueTween::snap(0.0, Curve::CubicOut);
+        self.anim.reset_press = PressBounce::default();
+        self.anim.play_press = PressBounce::default();
+        self.anim.step_buttons = Default::default();
+        self.anim.sync_button = Default::default();
+        self.anim.ambient.chip_hold = Default::default();
+        self.anim.ambient.speaker_hold = PressBounce::default();
         self.anim.shake_start = None;
         self.anim.error_flash = None;
         self.release();
@@ -1161,22 +1186,57 @@ impl Timer {
     pub fn hover(&mut self, point: Option<(f64, f64)>, now: f64, reduced: bool) -> bool {
         self.anim.reduced = reduced;
         let hit = point.map_or(Control::None, |(x, y)| Control::at(x, y));
+        let hit = if matches!(hit, Control::Step(_)) && self.state().is_running {
+            Control::None
+        } else {
+            hit
+        };
         let mut changed = self.hover_timer_controls(hit, now, reduced);
         changed |= self.hover_ambient(hit, now, reduced);
+        self.sync_buttons(hit, now, reduced);
+        if let Some(point) = point {
+            changed |= self.drag_button(point);
+        }
         if self.held != hit {
             match self.held {
                 Control::Noise(kind) => changed |= self.set_chip_hold(kind, false, now),
-                Control::Mute => {
-                    changed |= self.anim.ambient.speaker_hold.set(
-                        0.0,
-                        now,
-                        if reduced { 0.0 } else { 140.0 },
-                    );
-                }
+                Control::Mute => changed |= self.anim.ambient.speaker_hold.release(now),
                 _ => {}
             }
         }
         changed
+    }
+
+    pub fn drag_button(&mut self, point: (f64, f64)) -> bool {
+        match self.held {
+            Control::Play => self.anim.play_press.drag(point),
+            Control::Reset => self.anim.reset_press.drag(point),
+            Control::Step(dir) => self.anim.step_buttons[usize::from(dir < 0)].drag(point),
+            Control::Sync => self.anim.sync_button.drag(point),
+            Control::Mute => self.anim.ambient.speaker_hold.drag(point),
+            Control::Noise(kind) => usize::try_from(kind)
+                .ok()
+                .and_then(|index| self.anim.ambient.chip_hold.get_mut(index))
+                .is_some_and(|button| button.drag(point)),
+            _ => false,
+        }
+    }
+
+    fn sync_buttons(&mut self, hit: Control, now: f64, reduced: bool) {
+        let enabled = !self.state().is_running;
+        for (slot, dir) in [1, -1].into_iter().enumerate() {
+            let step = Control::Step(dir);
+            self.anim.step_buttons[slot].set(
+                enabled && hit == step,
+                enabled && self.held == step,
+                (now, reduced),
+            );
+        }
+        self.anim.sync_button.set(
+            hit == Control::Sync,
+            self.held == Control::Sync,
+            (now, reduced),
+        );
     }
 
     fn hover_timer_controls(&mut self, hit: Control, now: f64, reduced: bool) -> bool {
@@ -1226,20 +1286,20 @@ impl Timer {
         reduced: bool,
     ) -> Result<(), VnCoreError> {
         if !control.on_release() {
-            return self.press_at(control, time, reduced);
+            self.press_at(control, time, reduced)?;
+            self.sync_buttons(control, time.0, reduced);
+            return Ok(());
         }
         self.ensure_synced(reduced);
         self.held = control;
+        self.sync_buttons(control, time.0, reduced);
         match control {
+            Control::Play => self.anim.play_press.hold(time.0, 0.82, reduced),
+            Control::Reset => self.anim.reset_press.hold(time.0, 0.84, reduced),
             Control::Noise(kind) => {
                 self.set_chip_hold(kind, true, time.0);
             }
-            Control::Mute => {
-                self.anim
-                    .ambient
-                    .speaker_hold
-                    .set(1.0, time.0, if reduced { 0.0 } else { 80.0 });
-            }
+            Control::Mute => self.anim.ambient.speaker_hold.hold(time.0, 0.88, reduced),
             _ => {}
         }
         Ok(())
@@ -1258,6 +1318,7 @@ impl Timer {
             Ok(())
         };
         self.release_at(time.0);
+        self.sync_buttons(hit.unwrap_or_default(), time.0, reduced);
         if matches!(held, Control::Volume(_)) && !matches!(hit, Some(Control::Volume(_))) {
             self.anim
                 .ambient
@@ -1316,12 +1377,13 @@ impl Timer {
         if let Ok(index) = usize::try_from(kind)
             && let Some(hold) = self.anim.ambient.chip_hold.get_mut(index)
         {
-            let duration = if down { 80.0 } else { 180.0 };
-            return hold.set(
-                f64::from(down),
-                now,
-                if self.anim.reduced { 0.0 } else { duration },
-            );
+            if !down {
+                return hold.release(now);
+            }
+            if !hold.held() {
+                hold.hold(now, 0.93, self.anim.reduced);
+                return true;
+            }
         }
         false
     }
@@ -1368,18 +1430,20 @@ impl Timer {
             self.anim.ambient.vol_overscroll_release = None;
         }
         let result = self.drag(x, y);
+        self.sync_buttons(Control::at(x, y), now, reduced);
         self.sync_at(now, reduced);
         result
     }
 
     pub fn release_at(&mut self, now: f64) {
+        self.anim.play_press.release(now);
+        self.anim.reset_press.release(now);
         if let Control::Noise(kind) = self.held {
             self.set_chip_hold(kind, false, now);
         }
         let amb = &mut self.anim.ambient;
         if self.held == Control::Mute {
-            amb.speaker_hold
-                .set(0.0, now, if self.anim.reduced { 0.0 } else { 180.0 });
+            amb.speaker_hold.release(now);
         }
         if !self.anim.reduced
             && matches!(self.held, Control::Volume(_))
@@ -1546,6 +1610,8 @@ impl Timer {
             || a.play_morph.animating(now)
             || a.step_alpha.animating(now)
             || a.step_hover.iter().any(|h| h.animating(now))
+            || a.step_buttons.iter().any(|button| button.animating(now))
+            || a.sync_button.animating(now)
             || a.step_flash.iter().flatten().any(|s| now < s + 340.0)
             || a.progress.animating(now)
             || a.dot_alpha.animating(now)
@@ -1677,14 +1743,18 @@ impl Timer {
         let a = &self.anim;
         let reset_hover = a.reset_hover.value(now);
         let play_hover = a.play_hover.value(now);
-        let play_scale = if self.held == Control::Play && !a.play_press.animating(now) {
-            21.0 / 23.0
-        } else {
-            a.play_press.scale(now, 1.0 + 0.045 * play_hover)
-        };
+        let play_scale = a
+            .play_press
+            .scale(now, 1.0 + 0.045 * a.play_hover.spring(now));
         let (border_edit, border_error, track_alpha) = self.border_pose(now);
         let mut pose = TimerPose {
-            reset_scale: a.reset_press.scale(now, 1.0 + 0.045 * reset_hover),
+            reset_scale: a
+                .reset_press
+                .scale(now, 1.0 + 0.045 * a.reset_hover.spring(now)),
+            reset_offset: a.reset_press.offset(now),
+            play_offset: a.play_press.offset(now),
+            step_buttons: a.step_buttons.map(|button| button.transform(now, 0.88)),
+            sync_button: a.sync_button.transform(now, 0.92),
             reset_hover,
             play_scale,
             play_hover,
@@ -1713,7 +1783,7 @@ impl Timer {
     fn extra_pose(&self, now: f64) -> TimerExtraPose {
         let a = &self.anim.ambient;
         let chip_opacity =
-            std::array::from_fn(|i| mix(1.0, 0.82, a.chip_hold[i].value(now).clamp(0.0, 1.0)));
+            std::array::from_fn(|i| mix(1.0, 0.82, a.chip_hold[i].weight(now).clamp(0.0, 1.0)));
         TimerExtraPose {
             chip_opacity,
             chip_pulse: self.chip_pulse_overlay(now),
@@ -1733,21 +1803,21 @@ impl Timer {
         };
         pose.chip_hover = std::array::from_fn(|i| a.chip_hover[i].value(now));
         let pop = self.chip_content_pop(now);
+        pose.chip_offset = a.chip_hold.map(|button| button.offset(now));
         pose.chip_scale = std::array::from_fn(|i| {
-            let hold = a.chip_hold[i].value(now).clamp(0.0, 1.0);
             let sel = if self.noise.playing_kind == i32::try_from(i).unwrap_or(-1) {
                 pop
             } else {
                 1.0
             };
-            mix((1.0 + 0.03 * pose.chip_hover[i]) * sel, 0.93, hold)
+            a.chip_hold[i].scale(now, (1.0 + 0.03 * a.chip_hover[i].spring(now)) * sel)
         });
         pose.speaker_hover = a.speaker_hover.value(now);
-        pose.speaker_scale = mix(
-            1.0 + 0.12 * pose.speaker_hover,
-            0.88,
-            a.speaker_hold.value(now),
-        ) * mute_pop_scale(a.mute_pop, now);
+        pose.speaker_offset = a.speaker_hold.offset(now);
+        pose.speaker_scale = a
+            .speaker_hold
+            .scale(now, 1.0 + 0.12 * a.speaker_hover.spring(now))
+            * mute_pop_scale(a.mute_pop, now);
         pose.vol_fill = if self.anim.synced {
             a.vol_fill.value(now)
         } else {

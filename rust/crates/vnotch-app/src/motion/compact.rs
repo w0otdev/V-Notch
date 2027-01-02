@@ -24,6 +24,7 @@ impl CompactHover {
             frame.compact_hover_dx = 0.0;
         } else {
             frame.width *= sx;
+            frame.radius *= sx;
             frame.compact_hover_dx = sx - 1.0;
         }
         frame.glow = glow;

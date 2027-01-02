@@ -670,7 +670,8 @@ impl View {
             return;
         };
         let (sub_origin, scale) = (glow_sub_origin(target, (ox, oy)), target.scale);
-        let sp_scale = (sx * pose.icon_scale, sy * pose.icon_scale);
+        let (icon_x, icon_y) = crate::motion::liquid_axes(pose.icon_scale);
+        let sp_scale = (sx * icon_x, sy * icon_y);
         let key = speaker_glow_key(
             (w, h),
             (sub_origin, scale),
@@ -709,7 +710,8 @@ impl View {
         overlay: HudOverlay,
     ) -> Result<()> {
         let (sx, sy) = pose.scale;
-        let speaker_scale = (sx * pose.icon_scale, sy * pose.icon_scale);
+        let (icon_x, icon_y) = crate::motion::liquid_axes(pose.icon_scale);
+        let speaker_scale = (sx * icon_x, sy * icon_y);
         if self.flow.digits.animating(pose.now) {
             let mut canvas = Canvas {
                 target: Target {

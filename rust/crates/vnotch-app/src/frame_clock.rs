@@ -139,6 +139,15 @@ mod tests {
                 PostMessageW(null_mut(), super::super::CANVAS_FRAME, 0, 0),
                 0
             );
+            assert_ne!(
+                PostMessageW(
+                    null_mut(),
+                    super::super::glass_win32::MENU_GLASS_FRAME,
+                    0,
+                    0
+                ),
+                0
+            );
             assert_ne!(PostMessageW(null_mut(), WM_MOUSEWHEEL, 0, 0), 0);
         }
         clock.schedule(
@@ -148,12 +157,36 @@ mod tests {
         for expected in [
             super::super::GLASS_FRAME,
             super::super::CANVAS_FRAME,
+            super::super::glass_win32::MENU_GLASS_FRAME,
             WM_MOUSEWHEEL,
             WM_TIMER,
         ] {
             assert!(clock.next(null_mut(), &mut msg)?);
             assert_eq!(msg.message, expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn slower_panel_timers_do_not_hold_glass_past_the_next_capture() -> Result<()> {
+        let mut clock = FrameClock::new()?;
+        let mut data = NotchSettings::default();
+        clock.refresh = 144;
+        data.liquid_glass.target_fps = 144;
+        let now = clock.begin_frame();
+        assert!(!clock.coalesce_glass(&data));
+        for millis in [16, 22] {
+            let poll = Duration::from_millis(millis);
+            clock.schedule(now, poll);
+            assert!(!clock.coalesce_glass(&data));
+            clock.frame_start = now + poll - Duration::from_millis(2);
+            assert!(clock.coalesce_glass(&data));
+            clock.frame_start = now;
+        }
+        data.liquid_glass.target_fps = 30;
+        assert!(clock.coalesce_glass(&data));
+        clock.schedule(now, Duration::from_millis(50));
+        assert!(!clock.coalesce_glass(&data));
         Ok(())
     }
 
@@ -169,6 +202,33 @@ mod tests {
         assert_eq!(clock.due, Some(start + Duration::from_millis(32)));
         clock.schedule(start, Duration::ZERO);
         assert!(clock.due.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn menu_deadline_survives_early_wakes_and_skips_missed_frames() -> Result<()> {
+        let mut clock = FrameClock::new()?;
+        let settings = NotchSettings {
+            auto_animation_fps: true,
+            ..Default::default()
+        };
+        clock.refresh = 144;
+        let start = clock.begin_frame();
+        let period = clock.animation_period(&settings);
+        let first = clock.menu_deadline(None, &settings);
+        assert_eq!(first, (start + period, period));
+        clock.frame_start = start + period / 2;
+        assert_eq!(clock.menu_deadline(Some(first), &settings), first);
+        clock.frame_start = start + period * 3;
+        assert_eq!(
+            clock.menu_deadline(Some(first), &settings).0,
+            start + period * 4
+        );
+        clock.refresh = 60;
+        assert_eq!(
+            clock.menu_deadline(Some(first), &settings).0,
+            clock.frame_start + frame_period(60)
+        );
         Ok(())
     }
 
@@ -306,7 +366,7 @@ pub(super) fn dialog_fps(settings: &NotchSettings, refresh: Option<u32>) -> u32 
 
 pub(super) struct FrameClock {
     handle: OwnedHandle,
-    frame_start: Instant,
+    pub(super) frame_start: Instant,
     pub(super) refresh: u32,
     period: Duration,
     due: Option<Instant>,
@@ -519,6 +579,21 @@ impl FrameClock {
         period(data, self.refresh)
     }
 
+    pub(super) fn menu_deadline(
+        &self,
+        previous: Option<(Instant, Duration)>,
+        settings: &NotchSettings,
+    ) -> (Instant, Duration) {
+        let step = self.animation_period(settings);
+        let start = self.frame_start;
+        let due = match previous {
+            Some((due, period)) if period == step && start < due => due,
+            Some((due, period)) if period == step => next_deadline(due, step, start),
+            _ => start + step,
+        };
+        (due, step)
+    }
+
     pub fn glass_interval_ms(&self, data: &NotchSettings) -> f64 {
         let config = &data.liquid_glass;
         let target = if config.target_fps > 0 {
@@ -535,6 +610,14 @@ impl FrameClock {
 
     pub fn animating(&self) -> bool {
         self.due.is_some() && self.period <= Duration::from_millis(34)
+    }
+
+    pub(super) fn coalesce_glass(&self, data: &NotchSettings) -> bool {
+        self.animating()
+            && self.due.is_some_and(|due| {
+                due.saturating_duration_since(self.frame_start)
+                    <= Duration::from_secs_f64(self.glass_interval_ms(data) * 0.001)
+            })
     }
 
     #[cfg(test)]
@@ -625,9 +708,10 @@ impl FrameClock {
             let should_peek = !self.input_serviced || now < deadline;
             // SAFETY: Peek processes synchronous sends before waiting on this thread's queue.
             if should_peek && unsafe { PeekMessageW(msg, null_mut(), 0, 0, PM_REMOVE) } != 0 {
-                self.input_serviced = msg.hwnd != hwnd
-                    || !matches!(msg.message, super::GLASS_FRAME | super::CANVAS_FRAME)
-                    || !self.animating();
+                let frame_wake = msg.message == super::glass_win32::MENU_GLASS_FRAME
+                    || (msg.hwnd == hwnd
+                        && matches!(msg.message, super::GLASS_FRAME | super::CANVAS_FRAME));
+                self.input_serviced = !frame_wake || !self.animating();
                 return Ok(msg.message != WM_QUIT);
             }
             let check = if should_peek { Instant::now() } else { now };

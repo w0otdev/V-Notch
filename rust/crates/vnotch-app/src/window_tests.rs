@@ -379,6 +379,26 @@ fn volume_drag_ends_when_the_left_button_is_released_outside_the_window() {
 }
 
 #[test]
+fn separate_notch_shortcuts_are_idempotent_and_can_reverse_a_transition() -> Result<()> {
+    let mut view = MainView::new(Layout {
+        island: false,
+        widget: true,
+    })?;
+    assert!(!view.set_expanded(false, 0.0));
+    assert!(view.set_expanded(true, 10.0));
+    assert_eq!(view.target(), NotchView::Media);
+    assert!(!view.set_expanded(true, 20.0));
+    assert!(view.set_expanded(false, 30.0));
+    assert_eq!(view.target(), NotchView::Compact);
+    assert!(!view.set_expanded(false, 40.0));
+    view.navigate_tab(NotchView::AudioMixer, 50.0);
+    assert!(!view.set_expanded(true, 60.0));
+    assert_eq!(view.target(), NotchView::AudioMixer);
+    assert!(view.set_expanded(false, 70.0));
+    Ok(())
+}
+
+#[test]
 fn accessibility_escape_and_nav_cycling_respect_expanded_state() -> Result<()> {
     let mut view = MainView::new(Layout {
         island: false,
@@ -1230,7 +1250,7 @@ fn usage_motion_intensity_zero_matches_reduced_motion_and_snaps_active_state() -
     assert!(snapped.compact_reveal.is_none());
     assert!(snapped.refresh_angle.abs() < 1e-6);
     assert!((snapped.hover[2] - 1.0).abs() < 1e-6);
-    assert!((snapped.scale[2] - 1.0).abs() < 1e-6);
+    assert!((snapped.buttons[2].scale - 1.0).abs() < 1e-6);
     Ok(())
 }
 
@@ -1334,22 +1354,32 @@ fn notes_window_routes_navigation_input_search_delete_and_reminders() -> Result<
     notes_type(&mut host, 1910, "Ghi chú\rChi tiết")?;
     assert_eq!(host.view.notes.body(), "Ghi chú\nChi tiết");
     notes_click(&mut host, 2600, (348., 50.))?;
-    notes_type(&mut host, 2700, "1m\r")?;
-    assert!(host.view.notes.next_reminder().is_some());
-    notes_frame(&mut host, 3100, "scheduled")?;
-    let page = host.surface.renderer.notes_page().unwrap();
-    let ([x, y, w, h], _) = *page
-        .buttons
-        .iter()
-        .find(|(_, hit)| *hit == Hit::ClearReminder)
-        .unwrap();
-    assert_eq!(y, 36.);
-    notes_click(&mut host, 3120, (x + w / 2., y + h / 2.))?;
-    assert!(host.view.notes.next_reminder().is_none());
+    notes_type(&mut host, 2700, "Công việc\r")?;
+    assert_eq!(host.view.notes.text(Field::Title), "Công việc");
+    assert_eq!(host.view.notes.focus, Some(Field::Body));
     assert_eq!(host.view.notes.body(), "Ghi chú\nChi tiết");
-    notes_click(&mut host, 3180, (348., 50.))?;
-    notes_type(&mut host, 3240, "1m\r")?;
-    assert!(host.view.notes.next_reminder().is_some());
+    let rename = MSG {
+        hwnd: host.hwnd,
+        message: WM_KEYDOWN,
+        wParam: usize::from(windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F2),
+        ..Default::default()
+    };
+    host.event(&rename, Duration::from_millis(2850))?;
+    assert_eq!(host.view.notes.focus, Some(Field::Title));
+    notes_type(&mut host, 2860, " mới")?;
+    assert_eq!(host.view.notes.text(Field::Title), "Công việc mới");
+    let escape = MSG {
+        wParam: usize::from(windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE),
+        ..rename
+    };
+    host.event(&escape, Duration::from_millis(2930))?;
+    assert_eq!(host.view.notes.text(Field::Title), "Công việc");
+    host.event(&rename, Duration::from_millis(2970))?;
+    assert!(host.page_keyboard().tab_from_note(false, 2980.));
+    assert_eq!(host.view.notes.focus, Some(Field::Body));
+    assert!(host.page_keyboard().tab_from_note(true, 2990.));
+    assert_eq!(host.view.notes.focus, Some(Field::Title));
+    notes_frame(&mut host, 3100, "title")?;
     notes_click(&mut host, 3300, (88., 50.))?;
     notes_type(&mut host, 3400, "\u{20000}")?;
     assert_eq!(host.view.notes.text(Field::Search), "\u{20000}");
@@ -1364,6 +1394,14 @@ fn notes_window_routes_navigation_input_search_delete_and_reminders() -> Result<
     notes_click(&mut host, 5160, (213., 211.))?;
     assert!(!host.view.notes.confirming);
     assert_eq!(host.view.notes.book.notes.len(), 1);
+    assert!(
+        host.surface
+            .renderer
+            .notes_page()
+            .unwrap()
+            .buttons
+            .is_empty()
+    );
     host.view.notes.book.notes[0].reminder = Some(1);
     assert!(!host.present_note_reminder(5260.)?);
     host.view.navigate(NotchView::Compact, 5300.);
@@ -1378,6 +1416,8 @@ fn notes_window_routes_navigation_input_search_delete_and_reminders() -> Result<
     assert!(host.present_note_reminder(6120.)?);
     assert!(host.view.notes.next_reminder().is_none());
     assert!(host.view.notification.is_some());
+    assert!(!host.present_notification(&Default::default(), 6200., 6200)?);
+    assert!(host.notifications.deferred.is_some());
     notes_type(&mut host, 6940, "\r")?;
     notes_frame(&mut host, 7700, "reopened")?;
     assert_eq!(host.view.target(), NotchView::Notes);
@@ -1542,6 +1582,22 @@ fn island_media_point_matches_rendered_seek_bar_centerline() -> Result<()> {
             let win_y = top + notch_pt.1;
             let local = media_local_point(&frame, &view, (notch_pt.0, win_y - top));
             assert_eq!(crate::media::hit(local), Some(expected));
+            let moving = crate::motion::Frame {
+                media_scale_delta: -0.12,
+                media_x: 18.0,
+                media_y: 5.0,
+                ..frame
+            };
+            let (sx, sy) = crate::motion::liquid_axes(0.88);
+            let pivot_x = frame.width * 0.5;
+            let pivot_y = if island { 74.0 } else { 70.5 };
+            let point = (
+                pivot_x + moving.media_x + (notch_pt.0 - pivot_x) * sx,
+                pivot_y + (notch_pt.1 + moving.media_y - pivot_y) * sy,
+            );
+            let mapped = media_local_point(&moving, &view, point);
+            assert!((mapped.0 - local.0).abs() < 1e-6);
+            assert!((mapped.1 - local.1).abs() < 1e-6);
         }
     }
     Ok(())

@@ -14,9 +14,12 @@ mod tween;
 mod usage;
 
 pub use frame::{FlyingCover, FocusRing, Frame, RestorePose};
+pub(crate) use tween::SpringState;
 pub use tween::{
-    Curve, HoverFade, PressBounce, SoftSpring, ValueTween, back_out_amp, blend_rgb, exponential,
-    haptic_bounce, mix, progress, quad_in_out, spline, spring_scale_ease,
+    ButtonSpring, ButtonSprings, ButtonTransform, Curve, HoverFade, PressBounce, SoftSpring,
+    ValueTween, back_out_amp, blend_rgb, button_ease, exponential, haptic_bounce, liquid_axes,
+    liquid_bounds, liquid_progress, liquid_thumb, mix, progress, quad_in_out, rubber_band, spline,
+    spring_scale_ease,
 };
 
 use crate::Layout;
@@ -298,6 +301,9 @@ impl MainView {
         self.volume.reduced = reduced;
         if let Some(badge) = &mut self.update {
             badge.reduced = reduced;
+            if reduced {
+                badge.bounce = PressBounce::default();
+            }
         }
         if let Some(device) = &mut self.device {
             device.set_reduced(reduced);
@@ -411,6 +417,7 @@ impl MainView {
         if self.completing() {
             if let Some(slot) = self.completion_hit((x, y), now) {
                 self.completion_actions.press(slot, now, self.reduced());
+                self.completion_actions.drag((x, y));
             }
             return Ok(false);
         }
@@ -454,6 +461,7 @@ impl MainView {
             PagePress::Timer(control) => {
                 self.timer
                     .pointer_down(control, (now, ticks), self.reduced())?;
+                self.timer.drag_button((x, y));
             }
             PagePress::Drag => return Ok(true),
             PagePress::Background => self.background_click(now, (locked, double_click)),
@@ -524,6 +532,15 @@ impl MainView {
         } else {
             self.expand(now);
         }
+    }
+
+    pub fn set_expanded(&mut self, expanded: bool, now: f64) -> bool {
+        if self.pages.expanded() == expanded || self.completing() || self.notification.is_some() {
+            return false;
+        }
+        self.timer.cancel();
+        self.toggle(now);
+        self.pages.expanded() == expanded
     }
 
     pub fn expand(&mut self, now: f64) {

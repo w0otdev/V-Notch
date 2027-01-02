@@ -66,25 +66,75 @@ pub fn normalize_liquid_glass(g: &mut LiquidGlassConfig) -> bool {
     let mut changed = false;
     normalize_glass_optics(g, &mut changed);
     normalize_glass_refraction(g, &mut changed);
+    normalize_advanced_glass(g, &mut changed);
     changed
 }
 
+fn normalize_advanced_glass(g: &mut LiquidGlassConfig, changed: &mut bool) {
+    let advanced = &mut g.advanced;
+    if let Some(value) = &mut advanced.light_angle {
+        clamp_i32(value, -180, 180, changed);
+    }
+    if let Some(value) = &mut advanced.light_travel {
+        clamp_i32(value, 0, 180, changed);
+    }
+    if let Some(value) = &mut advanced.shadow_offset {
+        clamp_i32(value, -40, 40, changed);
+    }
+    for value in [
+        &mut advanced.tint_red,
+        &mut advanced.tint_green,
+        &mut advanced.tint_blue,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        clamp_i32(value, 0, 255, changed);
+    }
+    for value in [
+        &mut advanced.dim,
+        &mut advanced.rim_shade,
+        &mut advanced.hairline,
+        &mut advanced.outer_edge,
+        &mut advanced.light_power,
+        &mut advanced.tint_strength,
+        &mut advanced.light_lift,
+        &mut advanced.light_luminance,
+        &mut advanced.light_luminance_mix,
+        &mut advanced.light_lighten,
+        &mut advanced.light_darken_to,
+        &mut advanced.light_darken,
+        &mut advanced.dark_lift,
+        &mut advanced.dark_luminance,
+        &mut advanced.dark_luminance_mix,
+        &mut advanced.dark_lighten,
+        &mut advanced.dark_darken_to,
+        &mut advanced.dark_darken,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        clamp_i32(value, 0, 100, changed);
+    }
+}
+
 fn normalize_glass_optics(g: &mut LiquidGlassConfig, changed: &mut bool) {
-    clamp_f64(&mut g.blur_amount, (0.0, 1.0, 0.3), changed);
+    clamp_f64(&mut g.blur_amount, (0.0, 1.0, 0.15), changed);
+    clamp_f64(&mut g.glass_tint, (0.0, 1.0, 0.5), changed);
     clamp_f64(&mut g.refraction, (0.0, 1.5, 1.0), changed);
     clamp_f64(&mut g.edge_bend, (0.0, 10.0, 1.50), changed);
-    clamp_f64(&mut g.chromatic_aberration, (0.0, 1.0, 0.20), changed);
-    clamp_f64(&mut g.edge_highlight, (0.0, 1.0, 0.24), changed);
+    clamp_f64(&mut g.chromatic_aberration, (0.0, 1.0, 0.12), changed);
+    clamp_f64(&mut g.edge_highlight, (0.0, 1.0, 0.36), changed);
     clamp_f64(&mut g.touch_light, (0.0, 3.0, 0.0), changed);
     clamp_f64(&mut g.specular, (0.0, 1.0, 0.0), changed);
     clamp_f64(&mut g.fresnel, (0.0, 1.0, 0.0), changed);
-    clamp_f64(&mut g.distortion, (0.0, 1.0, 0.08), changed);
+    clamp_f64(&mut g.distortion, (0.0, 1.0, 0.0), changed);
     clamp_i32(&mut g.corner_radius, 0, 50, changed);
-    clamp_f64(&mut g.z_radius, (0.05, 0.60, 0.23), changed);
+    clamp_f64(&mut g.z_radius, (0.05, 0.60, 0.26), changed);
     clamp_f64(&mut g.opacity, (0.0, 1.0, 1.0), changed);
-    clamp_f64(&mut g.saturation, (-1.0, 1.0, 0.15), changed);
-    clamp_f64(&mut g.brightness, (-0.5, 0.5, -0.05), changed);
-    clamp_f64(&mut g.shadow_opacity, (0.0, 1.0, 0.85), changed);
+    clamp_f64(&mut g.saturation, (-1.0, 1.0, 0.05), changed);
+    clamp_f64(&mut g.brightness, (-0.5, 0.5, 0.0), changed);
+    clamp_f64(&mut g.shadow_opacity, (0.0, 1.0, 0.35), changed);
     clamp_i32(&mut g.shadow_spread, 0, 40, changed);
     clamp_i32(&mut g.bevel_mode, 0, 1, changed);
     clamp_i32(&mut g.target_fps, 0, 240, changed);
@@ -98,7 +148,7 @@ fn normalize_glass_refraction(g: &mut LiquidGlassConfig, changed: &mut bool) {
     clamp_f64(&mut g.refraction_c, (0.0, 20.0, 5.2), changed);
     clamp_f64(&mut g.refraction_d, (0.0, 20.0, 6.9), changed);
     clamp_f64(&mut g.f_power, (0.1, 10.0, 1.0), changed);
-    clamp_f64(&mut g.noise, (0.0, 1.0, 0.04), changed);
+    clamp_f64(&mut g.noise, (0.0, 1.0, 0.0), changed);
     clamp_f64(&mut g.glow_weight, (-2.0, 2.0, 0.692), changed);
     clamp_f64(&mut g.glow_bias, (-2.0, 2.0, -0.040), changed);
     clamp_f64(&mut g.glow_edge0, (-2.0, 2.0, 0.441), changed);

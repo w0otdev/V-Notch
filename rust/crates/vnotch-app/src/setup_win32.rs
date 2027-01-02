@@ -551,6 +551,7 @@ impl SetupWindow<'_> {
             return Ok(None);
         }
         self.wizard.pressed = hit;
+        self.wizard.drag_button(point);
         self.wizard.focus = hit;
         if hit == Some(Control::Path) {
             self.wizard.reset_caret_blink();
@@ -587,7 +588,7 @@ impl SetupWindow<'_> {
             self.view.drag_scroll(&mut self.wizard, point.1 - offset);
         } else if self.wizard.pressed == Some(Control::Path) {
             self.view.place_path(&mut self.wizard, point.0, true)?;
-        } else if self.wizard.hover == hit && !thumb_changed {
+        } else if !self.wizard.drag_button(point) && self.wizard.hover == hit && !thumb_changed {
             return Ok(None);
         }
         self.wizard.hover = hit;

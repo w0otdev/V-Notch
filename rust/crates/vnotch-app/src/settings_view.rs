@@ -1,5 +1,6 @@
 #[path = "settings_dropdown.rs"]
 mod dropdown;
+pub(crate) use dropdown::TextMenu;
 #[path = "settings_entrance.rs"]
 pub(crate) mod entrance;
 #[path = "settings_feedback.rs"]
@@ -12,10 +13,8 @@ mod icon;
 pub(crate) fn paint_media_pin(
     target: &mut Target<'_>,
     shape: &[Vec<f64>],
-    center: (f64, f64),
-    size: f64,
+    [left, top, width, height]: Rect,
 ) {
-    let (left, top) = (center.0 - size * 0.5, center.1 - size * 0.5);
     let opacity = target.opacity;
     for (x, y, weight) in [
         (0.0, 0.0, 0.32),
@@ -25,19 +24,19 @@ pub(crate) fn paint_media_pin(
         (0.0, 1.0, 0.12),
     ] {
         target.opacity = opacity * weight;
-        icon::paint(
+        icon::paint_rect(
             target,
             shape,
-            (left + x, top + 1.0 + y),
-            (size, 24.0, [0; 3], icon::FillRule::NonZero),
+            [left + x, top + 1.0 + y, width, height],
+            (24.0, [0; 3], icon::FillRule::NonZero),
         );
     }
     target.opacity = opacity;
-    icon::paint(
+    icon::paint_rect(
         target,
         shape,
-        (left, top),
-        (size, 24.0, WHITE, icon::FillRule::NonZero),
+        [left, top, width, height],
+        (24.0, WHITE, icon::FillRule::NonZero),
     );
 }
 
@@ -47,13 +46,13 @@ pub(crate) fn paint_update_notification(
     center: (f64, f64),
     scale: f64,
 ) {
-    let half = 8.0 * scale;
-    icon::paint(
-        target,
-        path,
-        (center.0 - half, center.1 - half),
-        (2.0 * half, 512.0, WHITE, icon::FillRule::EvenOdd),
-    );
+    let rect = crate::motion::ButtonTransform::scaled(scale).rect([
+        center.0 - 8.0,
+        center.1 - 8.0,
+        16.0,
+        16.0,
+    ]);
+    icon::paint_rect(target, path, rect, (512.0, WHITE, icon::FillRule::EvenOdd));
 }
 #[path = "settings_notice.rs"]
 mod notice;
@@ -1205,7 +1204,7 @@ mod tests {
 
     #[test]
     fn search_localizes_unaccented_input_clips_rows_and_clears_the_empty_state() -> Result<()> {
-        use crate::settings_editor::{Choice, Entry};
+        use crate::settings_editor::Choice;
         let settings = NotchSettings {
             language: "vi".into(),
             has_seen_cpp26_notice: true,
@@ -1226,7 +1225,7 @@ mod tests {
         assert!(view.max_scroll > 240.0);
         assert!(matches!(
             view.hit((350.0, 600.0)),
-            Some((_, Action::Focus(Entry::ClipboardHotkey)))
+            Some((_, Action::Record(crate::tray_hotkey::Shortcut::Clipboard)))
         ));
         assert!(view.hit((350.0, 618.0)).is_none());
         editor.scroll = view.max_scroll;
@@ -1570,24 +1569,35 @@ mod tests {
     fn wrapped_volume_description_moves_the_next_behavior_switch() -> Result<()> {
         for dpi in [96, 120, 144] {
             let mut view = SettingsView::new(dpi)?;
-            for (language, y) in [("en", 496.0567), ("ru", 514.0567)] {
+            let mut positions = Vec::new();
+            for language in ["en", "ru"] {
                 let settings = NotchSettings {
                     language: language.into(),
                     ..NotchSettings::default()
                 };
                 let editor = Editor::new(&settings, Section::Behavior);
                 view.draw(&editor)?;
-                let (row, action) = view.hit((600.0, y + 18.0)).ok_or("missing drag switch")?;
-                assert!(matches!(action, Action::Toggle(_)));
-                assert!((row[1] - y).abs() < 0.01, "{language} {dpi} {row:?}");
+                let row = view
+                    .content_rect(|action| {
+                        let Action::Toggle(field) = action else {
+                            return false;
+                        };
+                        let mut probe = settings.clone();
+                        *field(&mut probe) = !settings.allow_notch_dragging;
+                        probe.allow_notch_dragging != settings.allow_notch_dragging
+                    })
+                    .ok_or("missing drag switch")?;
+                assert!(row[3] >= 60.0);
+                positions.push(row[1]);
             }
+            assert_ne!(positions[0], positions[1]);
         }
         Ok(())
     }
 
     #[test]
-    fn behavior_scroll_exposes_the_entire_clipboard_shortcut_and_hint() -> Result<()> {
-        use crate::settings_editor::Entry;
+    fn behavior_scroll_exposes_all_shortcut_recorders() -> Result<()> {
+        use crate::tray_hotkey::Shortcut;
         for dpi in [96, 120, 144, 192] {
             let mut view = SettingsView::new(dpi)?;
             for language in ["en", "vi"] {
@@ -1599,20 +1609,19 @@ mod tests {
                 view.draw(&editor)?;
                 editor.scroll = view.max_scroll;
                 view.draw(&editor)?;
-                let (rect, action) = view
-                    .hit((530.0, CONTENT_END - 85.0))
-                    .ok_or("missing shortcut input")?;
-                assert!(matches!(action, Action::Focus(Entry::ClipboardHotkey)));
-                assert!((rect[3] - 44.0).abs() < 0.01);
-                assert!((CONTENT_END - rect[1] - rect[3] - 79.0).abs() < 0.01);
-                editor.edit(action, 0.0);
-                editor.insert_text("Ctrl+Alt+");
-                editor.edit(Action::Search, 0.0);
-                assert_eq!(editor.hotkey_hint(), "clipboard.invalidHotkey");
-                editor.edit(action, 0.0);
-                editor.character('V');
-                assert_eq!(editor.entry_text(Entry::ClipboardHotkey), "Ctrl+Alt+V");
-                assert_eq!(editor.hotkey_hint(), "settings.clipboardHotkey.hint");
+                for shortcut in Shortcut::ALL {
+                    let rect = view
+                        .focus_matching(
+                            &mut editor,
+                            |a| matches!(a, Action::Record(s) if s == shortcut),
+                        )?
+                        .ok_or("missing shortcut recorder")?;
+                    assert!((rect[3] - 44.0).abs() < 0.01);
+                    assert!(rect[1] + rect[3] <= CONTENT_END);
+                    assert!(
+                        matches!(view.focus_hit(rect), Some(Action::Record(s)) if s == shortcut)
+                    );
+                }
             }
         }
         Ok(())
@@ -1708,7 +1717,7 @@ mod tests {
             accent: swatch(editor).1,
             strong: swatch(editor).2,
             control_right: 805.2,
-            card_fill: [8; 3],
+            card_fill: pages::card_color(),
             qr: None,
             top: 0.0,
             card_height: view.card_height,
@@ -2068,9 +2077,15 @@ mod tests {
         let idx = view
             .hits
             .iter()
-            .position(|(_, a)| matches!(a, Action::Dropdown(Choice::Idle)))
-            .ok_or("missing idle combo")?;
+            .position(|(_, a)| matches!(a, Action::Select(Choice::Idle, 0)))
+            .ok_or("missing idle segment")?;
         let combo = view.hits[idx].0;
+        for i in 0..4 {
+            let (cell, action) = view.hits[idx + i];
+            assert!(matches!(action,Action::Select(Choice::Idle,index) if index==i));
+            assert!((cell[0] - combo[0] - crate::canvas::layout_count(i) * combo[2]).abs() < 0.01);
+            assert_eq!(cell[1..], combo[1..]);
+        }
         let toggles: Vec<f64> = view.hits[idx + 1..]
             .iter()
             .filter_map(|(r, a)| matches!(a, Action::Toggle(_)).then_some(r[1] + r[3] * 0.5))
@@ -2127,6 +2142,7 @@ struct Popup {
 
 #[derive(Default)]
 struct DropdownOverlay {
+    text: Option<TextMenu>,
     active: Option<Popup>,
     closing: Option<Popup>,
     main_thumb: dropdown::ThumbState,
@@ -2134,11 +2150,20 @@ struct DropdownOverlay {
 }
 
 impl SettingsView {
+    pub(crate) fn open_text_menu(&mut self, point: (f64, f64), items: [(usize, String, bool); 8]) {
+        let local = self.entrance_point(point).unwrap_or(point);
+        self.dropdowns.text = Some(TextMenu::new(local, items, self.reduced_motion));
+    }
+
+    pub(crate) fn text_menu(&mut self) -> Option<&mut TextMenu> {
+        self.dropdowns.text.as_mut().filter(|menu| !menu.closing)
+    }
+
     pub fn set_dropdown_from_keyboard(&mut self, from_keyboard: bool) {
         self.dropdowns.from_keyboard = from_keyboard;
     }
 
-    fn retire_dropdown(&mut self) {
+    fn retire_dropdown(&mut self) -> Result<()> {
         self.dropdowns.from_keyboard = false;
         if let Some(mut old) = self.dropdowns.active.take()
             && !self.reduced_motion
@@ -2146,15 +2171,20 @@ impl SettingsView {
             old.surface.begin_close(false);
             self.dropdowns.closing = Some(old);
         }
-        if let Some(closing) = &self.dropdowns.closing {
+        if let Some(closing) = &mut self.dropdowns.closing {
             if closing.surface.close_finished() {
                 self.dropdowns.closing = None;
-            } else {
+            } else if closing
+                .surface
+                .composite_glass(&mut self.image, closing.anchor, true)?
+                .is_none()
+            {
                 closing
                     .surface
                     .composite_faded(&mut self.image, closing.surface.close_alpha());
             }
         }
+        Ok(())
     }
 
     fn sync_popup(
@@ -2190,16 +2220,14 @@ impl SettingsView {
 
     fn draw_dropdown(&mut self, editor: &Editor) -> Result<()> {
         let Some(state) = editor.input.dropdown else {
-            self.retire_dropdown();
-            return Ok(());
+            return self.retire_dropdown();
         };
         let Some(&(anchor, _)) = self
             .hits
             .iter()
             .find(|(_, action)| matches!(action, Action::Dropdown(kind) if *kind == state.kind))
         else {
-            self.retire_dropdown();
-            return Ok(());
+            return self.retire_dropdown();
         };
         self.dropdowns.closing = None;
         let (items, _) = state.kind.options(editor, &self.locale);
@@ -2217,13 +2245,20 @@ impl SettingsView {
     }
 
     pub fn closing_dropdown_moving(&self) -> bool {
-        self.dropdowns
-            .closing
-            .as_ref()
-            .is_some_and(|p| !p.surface.close_finished())
+        self.dropdowns.text.as_ref().is_some_and(|menu| menu.moving)
+            || self
+                .dropdowns
+                .closing
+                .as_ref()
+                .is_some_and(|p| !p.surface.close_finished())
     }
 
     fn tick_dropdown(&mut self, seconds: f64) {
+        if let Some(menu) = &mut self.dropdowns.text
+            && !menu.advance(seconds, self.reduced_motion)
+        {
+            self.dropdowns.text = None;
+        }
         if let Some(popup) = &mut self.dropdowns.active {
             popup.surface.advance(seconds, self.reduced_motion);
         }
@@ -2266,7 +2301,7 @@ impl SettingsView {
         self.dropdowns
             .active
             .as_ref()
-            .is_some_and(|p| contains(p.surface.bounds, point))
+            .is_some_and(|p| contains(p.surface.visible_bounds(), point))
     }
 
     pub fn update_dropdown(
@@ -2281,11 +2316,19 @@ impl SettingsView {
         };
         popup.state = state;
         let surface = &mut popup.surface;
+        surface.set_glass(
+            popup.anchor,
+            editor.data.notch_style.eq_ignore_ascii_case("liquidglass"),
+            self.reduced_motion,
+        );
         surface.retarget(state, self.reduced_motion);
         if seconds > 0.0 {
             surface.advance(seconds, self.reduced_motion);
         }
         surface.render(state, &popup.items, (&mut self.font, accent))?;
+        if let Some(clip) = surface.composite_glass(&mut self.image, popup.anchor, full)? {
+            return Ok(Some(clip));
+        }
         surface.composite(&mut self.image, full);
         Ok(Some(surface.clip))
     }
@@ -3069,6 +3112,21 @@ impl SettingsView {
         self.draw_navigation(editor)?;
         self.draw_focus(editor, follow_lyrics);
         self.draw_dropdown(editor)?;
+        if self
+            .dropdowns
+            .text
+            .as_ref()
+            .is_some_and(|menu| menu.closing && !menu.moving)
+        {
+            self.dropdowns.text = None;
+        }
+        if let Some(menu) = &self.dropdowns.text {
+            let (accent, _) = self.current_accent(editor);
+            menu.draw(
+                crate::dialogs::canvas(&mut self.image, &mut self.font, self.scale),
+                accent,
+            )?;
+        }
         if self.closing() {
             self.compose_exit();
         } else {
@@ -3190,7 +3248,7 @@ impl SettingsView {
         let mut ui = Ui {
             feedback: &mut self.feedback,
             control_right: 805.2,
-            card_fill: [8; 3],
+            card_fill: pages::card_color(),
             qr: self.qr.as_ref(),
             canvas,
             icons,
@@ -4101,6 +4159,25 @@ impl Ui<'_> {
         })
     }
 
+    fn glass_button(&mut self, bounds: Rect, base: Color, rim: f64, press: f64) -> Result<()> {
+        let opacity = self.canvas.target.opacity;
+        self.canvas.target.opacity *= 1.0 - 0.1 * press;
+        self.canvas.glass_pill(bounds, bounds[3] * 0.5, (base, rim));
+        self.canvas.target.opacity = opacity;
+        self.button_lens(bounds, press)
+    }
+
+    fn button_lens(&mut self, bounds: Rect, press: f64) -> Result<()> {
+        if press <= 0.0 {
+            return Ok(());
+        }
+        let opacity = self.canvas.target.opacity;
+        self.canvas.target.opacity *= press;
+        let result = self.canvas.lens(bounds, press, |_| Ok(()));
+        self.canvas.target.opacity = opacity;
+        result
+    }
+
     fn draw_button(&mut self, rect: Rect, key: &str, action: Action, primary: bool) -> Result<()> {
         let [left, top, width, height] = rect;
         let center = (
@@ -4111,13 +4188,10 @@ impl Ui<'_> {
             Action::Link(url) => url,
             _ => key,
         };
-        let (hover, press, focused) = self.feedback.button(id, center, primary);
-        let scale = 1.0 - press * 0.014;
-        let w = width * scale;
-        let h = height * scale;
-        let x = left + (width - w) * 0.5;
-        let y = top + (height - h) * 0.5;
-        let bounds = [x, y, w, h];
+        let (hover, press, focused, transform) = self.feedback.button(id, center, primary);
+        let scale = transform.scale;
+        let bounds = transform.rect(rect);
+        let [x, y, w, h] = bounds;
         let (base, ink) = if primary {
             (self.accent, INK)
         } else if focused {
@@ -4125,20 +4199,12 @@ impl Ui<'_> {
         } else {
             ([20; 3], TEXT)
         };
-        let opacity = self.canvas.target.opacity;
-        if primary {
-            self.canvas.target.opacity *= 1.0 - 0.1 * press;
-        }
-        self.canvas.glass_pill(bounds, h * 0.5, (base, 1.0));
-        if hover > 0.0 {
-            self.canvas.target.opacity = opacity * hover * if primary { 1.0 } else { 14.0 / 255.0 };
-            if primary {
-                self.canvas.glass_pill(bounds, h * 0.5, (self.strong, 1.0));
-            } else {
-                self.canvas.fill(bounds, h * 0.5, WHITE);
-            }
-        }
-        self.canvas.target.opacity = opacity;
+        let face = if primary {
+            crate::canvas::tint(base, self.strong, hover)
+        } else {
+            crate::canvas::tint(base, WHITE, hover * (14.0 / 255.0))
+        };
+        self.glass_button(bounds, face, 1.0, press)?;
         let ink = if key == "settings.privacy.cleared" {
             [0x50, 0xc8, 0x78]
         } else {
@@ -4168,17 +4234,15 @@ impl Ui<'_> {
         Ok(())
     }
 
-    fn draw_discord_cta(&mut self, rect: Rect, id: &str) -> f64 {
+    fn draw_discord_cta(&mut self, rect: Rect, id: &str) -> Result<crate::motion::ButtonTransform> {
         use crate::canvas::tint;
         let [left, top, width, height] = rect;
         let center = (
             left + width * 0.5,
             top + height * 0.5 + self.canvas.target.origin.1,
         );
-        let (hover, press, focused) = self.feedback.button(id, center, false);
-        let scale = 1.0 + press * 0.025;
-        let (w, h) = (width * scale, height * scale);
-        let bounds = [left + (width - w) * 0.5, top + (height - h) * 0.5, w, h];
+        let (hover, press, focused, transform) = self.feedback.button(id, center, false);
+        let bounds = transform.rect(rect);
         let hi = hover.max(f64::from(focused));
         let bg = tint(
             tint([88, 101, 242], [103, 115, 246], hi),
@@ -4186,46 +4250,43 @@ impl Ui<'_> {
             press,
         );
         let rim = if focused { 0.8 } else { 0.35 };
-        self.canvas.glass_pill(bounds, h * 0.5, (bg, rim));
-        scale
+        self.glass_button(bounds, bg, rim, press)?;
+        Ok(transform)
     }
 
-    fn draw_discord_ghost(&mut self, rect: Rect, id: &str) -> Color {
+    fn draw_discord_ghost(
+        &mut self,
+        rect: Rect,
+        id: &str,
+    ) -> Result<(Color, crate::motion::ButtonTransform)> {
         use crate::canvas::tint;
         let [left, top, width, height] = rect;
         let center = (
             left + width * 0.5,
             top + height * 0.5 + self.canvas.target.origin.1,
         );
-        let (hover, press, focused) = self.feedback.button(id, center, false);
-        let scale = 1.0 - press * 0.014;
-        let (w, h) = (width * scale, height * scale);
-        let bounds = [left + (width - w) * 0.5, top + (height - h) * 0.5, w, h];
+        let (hover, press, focused, transform) = self.feedback.button(id, center, false);
+        let bounds = transform.rect(rect);
         let hi = hover.max(f64::from(focused));
         let bg = tint(tint([21, 23, 31], [32, 35, 46], hi), [17, 19, 26], press);
         let ink = tint([184, 192, 206], WHITE, hi);
-        self.canvas
-            .glass_pill(bounds, h * 0.5, (bg, 0.7 + 0.3 * hi));
-        ink
+        self.glass_button(bounds, bg, 0.7 + 0.3 * hi, press)?;
+        Ok((ink, transform))
     }
 
     fn draw_close_button(&mut self) -> Result<()> {
         use crate::canvas::tint;
         let close = [806.0, 37.0, 34.0, 34.0];
         let center = (823.0, 54.0 + self.canvas.target.origin.1);
-        let (hover, press, focused) = self.feedback.button("settings.close", center, false);
-        let size = 34.0 * (1.0 - press * 0.014);
-        let bounds = [823.0 - size * 0.5, 54.0 - size * 0.5, size, size];
+        let (hover, press, focused, transform) =
+            self.feedback.compact_button("settings.close", center);
+        let bounds = transform.rect(close);
         let base = if focused { [62; 3] } else { [46; 3] };
-        let opacity = self.canvas.target.opacity;
-        self.canvas.glass_pill(bounds, size * 0.5, (base, 0.65));
-        if hover > 0.0 {
-            self.canvas.target.opacity = opacity * hover * (14.0 / 255.0);
-            self.canvas.fill(bounds, size * 0.5, WHITE);
-            self.canvas.target.opacity = opacity;
-        }
+        let face = tint(base, WHITE, hover * (14.0 / 255.0));
+        self.glass_button(bounds, face, 0.65, press)?;
         let ink = tint([170; 3], WHITE, hover.max(f64::from(focused)));
-        self.canvas.label("×", (823.0, 54.0), (18.0, ink))?;
+        self.canvas
+            .label("×", transform.point((823.0, 54.0)), (18.0, ink))?;
         self.hits.push((close, Action::Close));
         Ok(())
     }
@@ -4272,20 +4333,22 @@ impl Ui<'_> {
             )?;
             if has_text {
                 let clear = [169.0, 41.0, 26.0, 26.0];
-                let (c_hover, c_press, c_focus) = self
+                let (c_hover, press, c_focus, transform) = self
                     .feedback
                     .exact_compact_button("settings.clearSearch", clear);
+                let bounds = transform.rect([171.0, 43.0, 22.0, 22.0]);
                 let hi = c_hover.max(f64::from(c_focus));
                 if hi > 0.0 {
                     let opacity = self.canvas.target.opacity;
-                    let r = 11.0 * (1.0 - 0.07 * c_press);
+                    let r = transform.radius(11.0);
                     self.canvas.target.opacity = opacity * hi * (36.0 / 255.0);
-                    self.canvas
-                        .fill([182.0 - r, 54.0 - r, 2.0 * r, 2.0 * r], r, WHITE);
+                    self.canvas.fill(bounds, r, WHITE);
                     self.canvas.target.opacity = opacity;
                 }
+                self.button_lens(bounds, press)?;
                 let ink = tint(TEXT, WHITE, hi);
-                self.canvas.label("×", (182.0, 54.0), (18.0, ink))?;
+                self.canvas
+                    .label("×", transform.point((182.0, 54.0)), (18.0, ink))?;
                 self.hits.push((clear, Action::ClearSearch));
             }
         }
@@ -4317,38 +4380,44 @@ impl Ui<'_> {
         self.canvas.fill([39.0, 537.4, 154.0, 1.0], 0.0, [26; 3]);
         for (i, link) in (0..4_u32).zip(LINKS) {
             let x = 65.0 + 34.0 * f64::from(i);
-            let (hover, press, focused) = self
+            let (hover, press, focused, transform) = self
                 .feedback
                 .compact_button(link, (x, 559.4 + self.canvas.target.origin.1));
             let hi = hover.max(f64::from(focused));
+            let center = transform.point((x, 559.4));
+            let rect = transform.rect([x - 15.0, 544.4, 30.0, 30.0]);
             if hi > 0.0 {
                 let opacity = self.canvas.target.opacity;
-                let r = 15.0 * (1.0 - 0.07 * press);
                 self.canvas.target.opacity = opacity * hi * (16.0 / 255.0);
-                self.canvas
-                    .fill([x - r, 559.4 - r, 2.0 * r, 2.0 * r], r, WHITE);
+                self.canvas.fill(rect, transform.radius(15.0), WHITE);
                 self.canvas.target.opacity = opacity;
             }
+            self.button_lens(rect, press)?;
             let hover_ink = if i == 3 { [126, 136, 255] } else { WHITE };
             let ink = crate::canvas::tint([140, 149, 158], hover_ink, hi);
-            self.canvas.icon(
+            self.canvas.morph_icon(
+                1.0,
                 (self.icons, 16 + i),
-                (x, 559.4),
-                (1.0 - 0.07 * press, 0.0, ink),
+                center,
+                (transform.scale, 0.0, ink),
             );
             self.hits
                 .push(([x - 17.0, 542.4, 34.0, 34.0], Action::Link(link)));
         }
         let rect = [39.0, 580.4, 154.0, 38.0];
-        let cta_scale = self.draw_discord_cta(rect, "settings.discord.sidebar");
+        let cta = self.draw_discord_cta(rect, "settings.discord.sidebar")?;
         let value = self.locale.get("settings.discordBanner.join");
         let value = self.canvas.trimmed(&value, rect[2] - 56.0, 14.0)?;
         let width = self.canvas.font.label(&value, 14.0)?.advance / self.canvas.target.scale;
         let x = 116.0 - width / 2.0 + 12.0;
+        self.canvas.morph_icon(
+            1.0,
+            (self.icons, 19),
+            cta.point((x - 16.0, 599.4)),
+            (cta.scale, 0.0, WHITE),
+        );
         self.canvas
-            .icon((self.icons, 19), (x - 16.0, 599.4), (cta_scale, 0.0, WHITE));
-        self.canvas
-            .label(&value, (x + width / 2.0, 599.4), (14.0, WHITE))?;
+            .label(&value, cta.point((x + width / 2.0, 599.4)), (14.0, WHITE))?;
         self.hits.push((rect, Action::Discord(true)));
         Ok(())
     }
@@ -4429,9 +4498,7 @@ impl Ui<'_> {
                 Some(self.results(start, index.ok_or("missing settings search index")?)?)
             }
             Section::Appearance => Some(self.appearance(start)?),
-            Section::Skins if glass_pose.0 > 0.0 => {
-                Some(self.glass_page_animated(start, glass_pose, is_glass)?)
-            }
+            Section::Skins => Some(self.glass_page(start, glass_pose.1, is_glass)?),
             Section::Behavior => Some(self.behavior(start)?),
             Section::ControlCenter => Some(self.controls(start)?),
             Section::Donating => Some(self.donating(start)?),

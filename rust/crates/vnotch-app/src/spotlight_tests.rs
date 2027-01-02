@@ -464,6 +464,102 @@ fn test_popup(reduced: bool) -> Result<Spotlight> {
 }
 
 #[test]
+fn stale_glass_wakes_are_handled_without_running_another_draw() -> Result<()> {
+    let mut popup = test_popup(false)?;
+    let wake = MSG {
+        hwnd: popup.shell.host.hwnd,
+        message: super::win32::GLASS_FRAME,
+        ..Default::default()
+    };
+    for open in [true, false] {
+        popup.shell.visibility.open = open;
+        assert_eq!(popup.session().dispatch(&wake)?, Some(true));
+    }
+    popup.shutdown()
+}
+
+#[test]
+fn spotlight_glass_follows_the_scheduled_frame_and_stops_during_handoff() -> Result<()> {
+    let mut popup = test_popup(false)?;
+    let hwnd = popup.shell.host.hwnd;
+    let visibility = &mut popup.shell.visibility;
+    visibility.open = true;
+    visibility.shared_clock = true;
+    let now = Instant::now();
+    assert!(visibility.needs_glass_redraw());
+    visibility.schedule(hwnd, now, Some(std::time::Duration::from_millis(16)))?;
+    assert!(!visibility.needs_glass_redraw());
+    visibility.schedule(hwnd, now, None)?;
+    assert!(visibility.needs_glass_redraw());
+    visibility.handoff = Some(500.);
+    assert!(!visibility.needs_glass_redraw());
+    popup.shutdown()
+}
+
+#[test]
+fn spotlight_returns_its_last_glass_plate_once_after_the_exit_morph() -> Result<()> {
+    let mut popup = test_popup(false)?;
+    popup.settings.notch_style = "liquidglass".into();
+    popup.session().sync_surface()?;
+    popup.shell.visibility.open = true;
+    popup.shell.visibility.closing = true;
+    let notch = Pose {
+        width: 200.,
+        height: 32.,
+        top_radius: 0.,
+        ..Pose::default()
+    };
+    popup
+        .scene
+        .frame
+        .motion
+        .close_with_ears(0., Some(notch), true);
+    let dpi = popup.scene.frame.dpi;
+    let config = &popup.settings.liquid_glass;
+    let plan = crate::glass::Plan::new(
+        &crate::motion::Frame {
+            width: notch.width,
+            height: notch.height,
+            radius: notch.radius,
+            morphing: true,
+            ..Default::default()
+        },
+        config,
+        crate::glass::Placement {
+            scale: f64::from(dpi) / 96.,
+            center: (960, 0),
+            desktop: (0, 0, 1920, 1080),
+            island: false,
+        },
+    )?;
+    let plate = crate::glass::Plate::synthetic_for_test(&plan, config, true)?;
+    let surface = popup
+        .scene
+        .frame
+        .surface
+        .as_mut()
+        .ok_or("missing Spotlight surface")?;
+    surface.renderer.glass_access = crate::glass::GlassAccess::Live;
+    surface.renderer.set_glass(Some(plate));
+    assert!(popup.take_return_glass(dpi).is_none());
+    popup.session().finish_close(600.)?;
+    assert!(matches!(popup.next_event(), Some(Event::ReturnHandoff)));
+    assert!(popup.take_return_glass(dpi).is_some());
+    assert!(popup.take_return_glass(dpi).is_none());
+    popup.shutdown()
+}
+
+#[test]
+fn spotlight_capture_follows_quick_invisible_mode_changes() -> Result<()> {
+    let mut popup = test_popup(true)?;
+    for enabled in [true, false] {
+        popup.apply_invisible(enabled)?;
+        assert_eq!(popup.settings.invisible_mode, enabled);
+    }
+    popup.shutdown()
+}
+
+#[test]
 fn ai_memory_releases_when_hidden_skips_inflight_and_restores_scroll() -> Result<()> {
     use vnotch_core::spotlight::SpotlightAiMessage;
     let mut popup = test_popup(true)?;

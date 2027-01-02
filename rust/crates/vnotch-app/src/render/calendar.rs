@@ -55,9 +55,7 @@ impl<'a> CalendarPass<'a> {
     pub(super) fn idle_widgets(
         &mut self,
         frame: &Frame,
-        time: &SYSTEMTIME,
-        view: &MainView,
-        ink: Option<crate::canvas::Color>,
+        (ink, alpha): (crate::canvas::Color, f64),
     ) -> crate::Result<()> {
         let top = self.tiles.viewport.shell_top(frame);
         let restore_y = frame.completion_restore.map_or(0.0, |r| r.y);
@@ -76,21 +74,9 @@ impl<'a> CalendarPass<'a> {
                 top + restore_y + frame.height / 2.0,
             ),
             scale: self.tiles.viewport.scale,
-            opacity: frame.idle_alpha,
+            opacity: frame.idle_alpha * alpha,
         };
-        crate::widgets::Widgets::get(self.widgets, self.dpi)?.compact(
-            target,
-            frame,
-            ink,
-            &Content {
-                time,
-                view,
-                frame,
-                locale: self.locale,
-            },
-        )?;
-
-        Ok(())
+        crate::widgets::Widgets::get(self.widgets, self.dpi)?.compact(target, frame, ink)
     }
 
     fn month_label(
@@ -112,7 +98,7 @@ impl<'a> CalendarPass<'a> {
             );
             return Ok(());
         }
-        let origin = (x - 13.5 * scale, y);
+        let origin = (x - 13.5 * crate::motion::liquid_axes(scale).0, y);
         let target = Target {
             clip: self
                 .tiles
@@ -164,14 +150,11 @@ impl<'a> CalendarPass<'a> {
         (scale, opacity): (f64, f64),
         content: &Content<'_>,
     ) -> crate::Result<f64> {
-        let x = |offset: f64| left + 395.925 + (offset - 395.925) * scale + motion_offset;
-        self.month_label((x(338.5), y - 10.0 * scale), (scale, opacity), content)?;
+        let (sx, sy) = crate::motion::liquid_axes(scale);
+        let x = |offset: f64| left + 395.925 + (offset - 395.925) * sx + motion_offset;
+        self.month_label((x(338.5), y - 10.0 * sy), (scale, opacity), content)?;
         let day_x = x(325.0 + self.calendar.month_width * 0.5);
-        self.draw_widget_day(
-            (day_x, y + 11.0 * scale),
-            (scale, opacity),
-            content.time.wDay,
-        )?;
+        self.draw_widget_day((day_x, y + 11.0 * sy), (scale, opacity), content.time.wDay)?;
         Ok(((325.0 + self.calendar.month_width + 6.0) - 364.0).clamp(0.0, 24.0))
     }
 
@@ -199,7 +182,10 @@ impl<'a> CalendarPass<'a> {
             };
             self.draw_right_widget(&content, widget_pose)?;
             self.draw_widget_greeting(
-                (left, base_y + 33.0 * base_scale),
+                (
+                    left,
+                    base_y + 33.0 * crate::motion::liquid_axes(base_scale).1,
+                ),
                 (base_scale, widget_opacity * hover.greeting_opacity),
                 (view.visible_widget(), &view.widget_motion),
             )?;
@@ -214,7 +200,8 @@ impl<'a> CalendarPass<'a> {
     ) -> crate::Result<()> {
         let view = content.view;
         let (motion, mode) = (&view.widget_motion, view.visible_widget());
-        let x = |offset: f64| left + 395.925 + (offset - 395.925) * scale + motion.offset;
+        let (sx, sy) = crate::motion::liquid_axes(scale);
+        let x = |offset: f64| left + 395.925 + (offset - 395.925) * sx + motion.offset;
         let opacity = opacity * motion.opacity;
         if mode == "clock" {
             self.month_label((x(338.5), y), (scale, opacity), content)?;
@@ -232,11 +219,10 @@ impl<'a> CalendarPass<'a> {
             0.0
         };
         let target = Target {
-            clip: self.tiles.viewport.clip(
-                x(318.0),
-                y - 48.0 * scale,
-                (144.0 * scale, 96.0 * scale),
-            ),
+            clip: self
+                .tiles
+                .viewport
+                .clip(x(318.0), y - 48.0 * sy, (144.0 * sx, 96.0 * sy)),
             image: self.tiles.surface,
             origin: (x(322.0), y),
             scale: self.tiles.viewport.scale,
@@ -257,11 +243,12 @@ impl<'a> CalendarPass<'a> {
         if !matches!(mode, "calendar" | "digitalclock") || alpha <= 0.001 {
             return Ok(());
         }
-        let x = |offset: f64| left + 395.925 + (offset - 395.925) * scale + motion.offset;
-        let clip =
-            self.tiles
-                .viewport
-                .clip(x(320.0), y - 10.0 * scale, (142.0 * scale, 20.0 * scale));
+        let (sx, sy) = crate::motion::liquid_axes(scale);
+        let x = |offset: f64| left + 395.925 + (offset - 395.925) * sx + motion.offset;
+        let clip = self
+            .tiles
+            .viewport
+            .clip(x(320.0), y - 10.0 * sy, (142.0 * sx, 20.0 * sy));
         let text = self
             .greeting_text
             .get_or_insert_with(|| self.locale.get("greeting.enjoyDay"))
@@ -289,7 +276,10 @@ impl<'a> CalendarPass<'a> {
         time: &SYSTEMTIME,
     ) {
         let date = Tile::date(time.wDay.clamp(1, 31), scale);
-        let center = (cx + self.calendar.clock.radius * 0.56 * scale, y);
+        let center = (
+            cx + self.calendar.clock.radius * 0.56 * crate::motion::liquid_axes(scale).0,
+            y,
+        );
         self.tiles.tile(date, center, opacity);
         let mut canvas = ClockCanvas {
             clip: self

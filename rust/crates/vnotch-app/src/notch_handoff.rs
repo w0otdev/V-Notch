@@ -129,6 +129,30 @@ fn confirm_spotlight(
     Ok(())
 }
 
+fn transfer_spotlight_background(window: &mut Preview, redraw: bool) -> Result<()> {
+    let Some(host) = &mut window.panels.spotlight else {
+        return Ok(());
+    };
+    if window
+        .view
+        .settings
+        .notch_style
+        .eq_ignore_ascii_case("liquidglass")
+    {
+        if let Some(plate) = window.surface.renderer.replace_glass(None) {
+            host.set_opening_glass(plate)?;
+        }
+        return Ok(());
+    }
+    if redraw {
+        let frame = window.view.frame(window.panels.last_now);
+        let time = window.clock.widget_time(&frame, &window.view);
+        window.surface.draw((&frame, &window.view), &time, false)?;
+    }
+    host.set_open_snapshot(Some(window.surface.renderer.surface.clone()));
+    Ok(())
+}
+
 fn handle_spotlight_opened(window: &mut Preview) -> Result<()> {
     let same_monitor = window
         .panels
@@ -145,17 +169,11 @@ fn handle_spotlight_opened(window: &mut Preview) -> Result<()> {
     window.panels.notch.cancel_return();
     window.status_menus().close_status_menus();
     if same_monitor {
-        if thumb_reset || shell_reset {
-            let frame = window.view.frame(window.panels.last_now);
-            let time = window.clock.widget_time(&frame, &window.view);
-            window.surface.draw((&frame, &window.view), &time, false)?;
-        }
-        if !window.reduced_motion
-            && let Some(host) = &mut window.panels.spotlight
-        {
-            host.set_open_snapshot(Some(window.surface.renderer.surface.clone()));
+        if !window.reduced_motion {
+            transfer_spotlight_background(window, thumb_reset || shell_reset)?;
         }
         window.panels.notch = NotchOwner::Spotlight;
+        window.workers.glass.pause(&mut window.surface.renderer);
         if let Some(position) = ANCHOR.get() {
             window.surface.show_at(window.hwnd, position, 0)?;
         }

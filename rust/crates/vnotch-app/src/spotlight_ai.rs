@@ -1303,7 +1303,9 @@ pub struct ProviderMenu {
     pub choices: [(AiProvider, Option<String>); 4],
     pub focus: Option<AiProvider>,
     pub pressed: Option<AiProvider>,
+    pub(super) buttons: crate::motion::ButtonSprings<AiProvider>,
     pub(super) motion: MenuSurfaceMotionState,
+    pub(super) liquid: bool,
     pub(super) highlight: super::motion::Glide,
     highlight_moving: bool,
     last_frame: Option<f64>,
@@ -1345,7 +1347,9 @@ impl ProviderMenu {
             choices,
             focus,
             pressed: None,
+            buttons: Default::default(),
             motion: resting_menu_motion(),
+            liquid: settings.notch_style.eq_ignore_ascii_case("liquidglass"),
             highlight,
             highlight_moving: false,
             last_frame: None,
@@ -1357,16 +1361,34 @@ impl ProviderMenu {
         self.motion.scale_y = 1. - (1. - self.motion.scale_x) * 0.65;
         self.motion.y = -2.;
         self.motion.opacity = 0.;
+        self.sync_shape();
         self.last_frame = Some(now);
     }
 
+    pub(super) fn sync_shape(&mut self) {
+        if self.liquid {
+            let t = self.motion.opacity;
+            self.motion.scale_x = crate::motion::mix(33. / 280., 1., t);
+            self.motion.scale_y = crate::motion::mix(33. / 186., 1., t);
+            self.motion.y = -33. * (1. - t);
+        }
+    }
+
     pub fn moving(&self) -> bool {
-        self.last_frame.is_some() || self.highlight_moving
+        self.last_frame.is_some() || self.highlight_moving || self.buttons.moving()
     }
 
     pub fn advance(&mut self, now: f64, reduced: bool) {
+        self.buttons.step(now, reduced);
         if let Some(last) = self.last_frame {
-            let settled = step_menu_surface(&mut self.motion, (now - last) / 1000., reduced);
+            let seconds = (now - last) / 1000.;
+            let settled = if self.liquid {
+                let done = crate::menu_motion::step_liquid_open(&mut self.motion, seconds, reduced);
+                self.sync_shape();
+                done
+            } else {
+                step_menu_surface(&mut self.motion, seconds, reduced)
+            };
             self.last_frame = (!settled).then_some(now);
         }
         if reduced {
@@ -1382,6 +1404,9 @@ impl ProviderMenu {
 
     pub fn set_focus(&mut self, focus: Option<AiProvider>, now: f64, reduced: bool) {
         self.focus = focus;
+        self.buttons.step(now, reduced);
+        self.buttons
+            .sync(self.focus.as_ref(), self.pressed.as_ref(), reduced);
         let rect = focus.and_then(|target| {
             self.choices
                 .iter()
@@ -1394,6 +1419,9 @@ impl ProviderMenu {
 
     pub fn set_pressed(&mut self, pressed: Option<AiProvider>, now: f64, reduced: bool) {
         self.pressed = pressed;
+        self.buttons.step(now, reduced);
+        self.buttons
+            .sync(self.focus.as_ref(), self.pressed.as_ref(), reduced);
         let dur = if reduced { 0. } else { 110. };
         self.highlight.press(pressed.is_some(), now, dur);
         self.highlight_moving = self.highlight.moving(now);

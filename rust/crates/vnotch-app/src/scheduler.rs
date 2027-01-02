@@ -39,6 +39,9 @@ fn feedback(host: &Preview) -> frame_clock::Feedback<'_> {
 }
 
 pub(super) fn schedule(host: &mut Preview, now: f64) {
+    host.status
+        .network
+        .schedule_frame(&host.clock, &host.view.settings);
     let interval = choose_base_interval(
         host.panels.settings_navigating() || host.status_moving(),
         host.clock.animation_period(&host.view.settings),

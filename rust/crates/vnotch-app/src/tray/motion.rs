@@ -4,6 +4,7 @@ use vnotch_core::clipboard::EntryId;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ControlPose {
+    pub transform: crate::motion::ButtonTransform,
     pub hover: f64,
     pub press: f64,
 }
@@ -79,6 +80,7 @@ impl CategoryInteraction {
 pub(crate) struct TrayMotion {
     pub(crate) hover: Hit,
     synced_hover: Hit,
+    pub(crate) buttons: crate::motion::ButtonSprings<Hit>,
     pressed: Option<Hit>,
     card_hover: HashMap<EntryId, Tween>,
     card_press: HashMap<EntryId, Tween>,
@@ -137,7 +139,16 @@ impl TrayMotion {
             |tween| tween.value,
         );
         let press = self.control_press.get(hit).map_or(0.0, |tween| tween.value);
-        ControlPose { hover, press }
+        let down = match hit {
+            Hit::CardCopy(_) | Hit::CardPin(_) | Hit::CardMenu(_) => 0.88,
+            Hit::Accept | Hit::Cancel | Hit::DetailsCopy | Hit::DetailsReveal => 0.96,
+            _ => 0.92,
+        };
+        ControlPose {
+            hover,
+            press,
+            transform: self.buttons.transform(hit, down),
+        }
     }
 
     pub(crate) fn category_pose(&self, id: &str) -> CategoryInteractionPose {
@@ -195,6 +206,7 @@ impl TrayMotion {
         if self.pressed.as_ref().is_some_and(|p| p != next) {
             self.release_press(now, mode);
         }
+        self.sync_buttons(now, mode);
         self.sync_search(search, now, mode);
         true
     }
@@ -249,6 +261,33 @@ impl TrayMotion {
         }
     }
 
+    fn sync_buttons(&mut self, now: f64, mode: MotionMode) {
+        let reduced = mode == MotionMode::Reduced;
+        let is_button = |hit: &&Hit| {
+            matches!(
+                hit,
+                Hit::Clear
+                    | Hit::SelectAll
+                    | Hit::Empty
+                    | Hit::Delete
+                    | Hit::Add
+                    | Hit::Accept
+                    | Hit::Cancel
+                    | Hit::CardCopy(_)
+                    | Hit::CardMenu(_)
+                    | Hit::CardPin(_)
+                    | Hit::DetailsCopy
+                    | Hit::DetailsReveal
+            )
+        };
+        self.buttons.step(now, reduced);
+        self.buttons.sync(
+            Some(&self.hover).filter(is_button),
+            self.pressed.as_ref().filter(is_button),
+            reduced,
+        );
+    }
+
     fn press_control(&mut self, hit: &Hit, now: f64, mode: MotionMode) {
         self.control_press
             .entry(hit.clone())
@@ -267,6 +306,7 @@ impl TrayMotion {
             return;
         }
         self.pressed = Some(hit.clone());
+        self.sync_buttons(now, mode);
         if matches!(overlay, Overlay::Menu(..)) && hit.is_menu_action() {
             if matches!(hit, Hit::Assign(_)) {
                 self.menu.set_submenu_pressed(true, now, mode);
@@ -316,6 +356,7 @@ impl TrayMotion {
 
     pub(super) fn active(&self) -> bool {
         self.search_glow.running
+            || self.buttons.moving()
             || self.menu.active()
             || self.categories.active()
             || self.card_hover.values().any(|tween| tween.running)
@@ -340,6 +381,8 @@ impl TrayMotion {
         {
             changed |= tween.step(now);
         }
+        changed |= self.buttons.moving();
+        self.buttons.step(now, mode == MotionMode::Reduced);
         self.prune();
         changed
     }
@@ -399,6 +442,7 @@ impl TrayMotion {
                 .or_default()
                 .retarget_mode(0.0, (now, 180.0), mode);
         }
+        self.sync_buttons(now, mode);
         self.menu.set_pressed(false, now, mode);
         self.menu.set_submenu_pressed(false, now, mode);
         true

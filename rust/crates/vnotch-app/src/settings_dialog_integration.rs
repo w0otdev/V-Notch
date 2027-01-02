@@ -2,6 +2,7 @@ use super::super::{NotchSettings, NotchView, Preview, Result};
 use super::DialogSession;
 use super::usage::UsageJob;
 use super::{Dialog, Effect};
+use crate::settings::QuickSetting;
 use crate::settings_editor::{Action, Section};
 use crate::translation_models::Operation;
 use vnotch_core::settings::normalize::{
@@ -148,7 +149,7 @@ impl super::super::Panels {
 }
 
 impl Preview {
-    fn apply_invisible(&mut self, enabled: bool, now: f64) {
+    fn apply_invisible(&mut self, enabled: bool, now: f64) -> Result<()> {
         self.dismiss_system_menu(now);
         self.panels.sync_icon(self.hwnd, (enabled, self.probe));
         super::super::apply_visibility(self.hwnd, enabled);
@@ -160,12 +161,13 @@ impl Preview {
         if let Some(inspector) = &self.panels.inspector {
             super::super::apply_visibility(inspector.hwnd, enabled);
         }
-        if let Some(host) = &self.panels.spotlight {
-            host.apply_invisible(enabled);
-        }
         if let Some(host) = &self.panels.translation {
             host.apply_invisible(enabled);
         }
+        if let Some(host) = &mut self.panels.spotlight {
+            host.apply_invisible(enabled)?;
+        }
+        Ok(())
     }
 
     pub(in super::super) fn toggle_invisible(&mut self, now: f64) -> Result<bool> {
@@ -176,12 +178,43 @@ impl Preview {
         self.preferences.save_invisible(enabled)?;
         self.status_menus().dismiss_status_menus(now);
         self.view.settings.invisible_mode = enabled;
-        self.apply_invisible(enabled, now);
+        self.apply_invisible(enabled, now)?;
         if let Some(dialog) = &mut self.panels.settings_window {
             dialog.editor.external_invisible(enabled);
             dialog.paint(false)?;
         }
         Ok(true)
+    }
+
+    pub(in super::super) fn toggle_quick_setting(&mut self, setting: QuickSetting) -> Result<()> {
+        if self.panels.settings_write_pending() {
+            return Ok(());
+        }
+        let enabled = !setting.enabled(&self.view.settings);
+        self.preferences.save_quick_setting(setting, enabled)?;
+        setting.apply(&mut self.view.settings, enabled);
+        if setting == QuickSetting::ReduceMotion {
+            self.refresh_motion();
+        }
+        if setting == QuickSetting::InteractionSounds {
+            if let Some(spotlight) = &mut self.panels.spotlight {
+                spotlight.sync_interaction_sounds(&self.view.settings);
+            }
+            if let Some(translation) = &mut self.panels.translation {
+                translation.sync_interaction_sounds(&self.view.settings);
+            }
+        }
+        if let Some(dialog) = &mut self.panels.settings_window {
+            dialog.editor.external_quick_setting(setting, enabled);
+            dialog.ui.surface.renderer.reduced_motion = self.reduced_motion;
+            dialog.paint(false)?;
+        }
+        self.play_cue(if enabled {
+            vnotch_core::audio::InteractionCue::ToggleOn
+        } else {
+            vnotch_core::audio::InteractionCue::ToggleOff
+        });
+        Ok(())
     }
 
     pub(in super::super) fn translation_event(
@@ -268,7 +301,7 @@ impl Preview {
             let mut dialog = Dialog::new(
                 self.hwnd,
                 &self.view,
-                (section, self.clipboard.shortcut.error),
+                (section, Some(self.shortcuts.errors)),
                 self.probe,
             )?;
             self.init_dialog_state(&mut dialog, section, now)?;
@@ -309,6 +342,23 @@ impl Preview {
         self.settings_effect(&effect, &baseline, now)
     }
 
+    fn record_hotkey(
+        &mut self,
+        keys: (u32, u32),
+        baseline: &NotchSettings,
+        now: f64,
+    ) -> Result<bool> {
+        let Some(dialog) = &mut self.panels.settings_window else {
+            return Ok(false);
+        };
+        let hwnd = (!self.probe).then_some(self.hwnd as i64);
+        if dialog.editor.record_hotkey(&mut self.shortcuts, hwnd, keys) {
+            self.settings_edit(&Effect::Preview, baseline, now)
+        } else {
+            self.paint_settings_effect(&Effect::Paint)
+        }
+    }
+
     fn settings_effect(
         &mut self,
         effect: &Effect,
@@ -323,6 +373,9 @@ impl Preview {
                 Ok(false)
             }
             Effect::CanvasSaved => self.canvas_saved(),
+            Effect::RecordHotkey(modifiers, key) => {
+                self.record_hotkey((*modifiers, *key), baseline, now)
+            }
             Effect::Update(request) => self.update_host().request_update(*request, now),
             Effect::Usage(action) => self.settings_usage(*action, baseline),
             Effect::ClearHistory => Ok(self.panels.clear_settings_history(
@@ -553,12 +606,13 @@ impl Preview {
     ) -> bool {
         let effective = effective_clipboard_settings(data, baseline, committed);
         self.clipboard.configure(self.hwnd, &effective, self.probe);
-        let error = self.clipboard.shortcut.error;
+        self.shortcuts
+            .configure((!self.probe).then_some(self.hwnd as i64), data);
         let Some(dialog) = &mut self.panels.settings_window else {
             return false;
         };
-        let changed = dialog.editor.notices.hotkey_error != error;
-        dialog.editor.notices.hotkey_error = error;
+        let changed = dialog.editor.notices.hotkeys.errors != self.shortcuts.errors;
+        dialog.editor.notices.hotkeys.errors = self.shortcuts.errors;
         changed
     }
 
@@ -610,13 +664,17 @@ impl Preview {
         let old = &self.view.settings;
         let inspector_changed = inspector_settings_changed(old, data);
         let usage_changed = usage_settings_changed(old, data);
+        let motion_changed = old.reduce_motion != data.reduce_motion;
         if !self.probe && old.process_priority != data.process_priority {
             super::super::apply_priority(&data.process_priority);
         }
         if old.invisible_mode != data.invisible_mode {
-            self.apply_invisible(data.invisible_mode, now);
+            self.apply_invisible(data.invisible_mode, now)?;
         }
         self.view.load_settings(data);
+        if motion_changed {
+            self.refresh_motion();
+        }
         if inspector_changed {
             self.sync_inspector();
         }

@@ -285,7 +285,10 @@ fn opening_and_closing_reach_the_wpf_endpoints() -> Result<(), VnCoreError> {
         assert_eq!(open.radius, 24.0);
         assert_eq!(open.content_alpha, 1.0);
         view.toggle(600.0);
-        assert_eq!(view.frame(600.0).width, open.width);
+        let closing = view.frame(600.0);
+        assert_eq!((closing.width, closing.radius), (open.width, open.radius));
+        let mid = view.frame(655.0);
+        assert!(mid.radius > compact.radius && mid.radius < open.radius);
         let closed = view.frame(1100.0);
         assert_eq!(closed.width, compact.width);
         assert_eq!(closed.height, compact.height);
@@ -618,21 +621,189 @@ fn glass_follows_the_shell_and_settles_before_the_gear_finishes() -> crate::Resu
 }
 
 #[test]
+fn liquid_bounds_stagger_edges_and_round_equal_radius_page_switches() {
+    let start = (480.0, 147.0, 24.0);
+    let end = (600.0, 376.0, 24.0);
+    assert_eq!(super::liquid_bounds(start, end, 0.0), start);
+    assert_eq!(super::liquid_bounds(start, end, 1.0), end);
+    let (w, h, r) = super::liquid_bounds(start, end, 0.5);
+    assert!(w > 540.0 && w < end.0);
+    assert!(h > start.1 && h < 261.5);
+    assert!(r > start.2 && r <= 0.5 * w.min(h));
+    assert_eq!(super::liquid_bounds(start, start, 0.5), start);
+}
+
+#[test]
+fn child_bounds_follow_the_morph_of_their_parent() {
+    let button = super::ButtonTransform {
+        scale: 0.9,
+        offset: (3.0, -2.0),
+    };
+    let parent = [10.0, 20.0, 80.0, 40.0];
+    let [x, y, w, h] = button.rect(parent);
+    let child = [50.0, 20.0, 40.0, 20.0];
+    let projected = button.child_rect(parent, child);
+    let expected = [x + w * 0.5, y, w * 0.5, h * 0.5];
+    for (actual, wanted) in projected.into_iter().zip(expected) {
+        assert!((actual - wanted).abs() < 1e-9);
+    }
+    assert_eq!(
+        super::ButtonTransform::default().child_rect(parent, child),
+        child
+    );
+}
+
+#[test]
+fn moving_switch_thumb_stretches_between_exact_endpoints() {
+    let rect = [12.0, 2.0, 18.0, 18.0];
+    assert_eq!(super::liquid_thumb(rect, 0.0), rect);
+    assert_eq!(super::liquid_thumb(rect, 1.0), rect);
+    let [x, y, w, h] = super::liquid_thumb(rect, 0.5);
+    assert!(w > rect[2] && h < rect[3]);
+    assert!((x + w * 0.5 - 21.0).abs() < 1e-9);
+    assert!((y + h * 0.5 - 11.0).abs() < 1e-9);
+}
+
+#[test]
+fn button_edges_squash_towards_the_drag_and_settle_at_the_original_bounds() {
+    let rect = [10.0, 20.0, 80.0, 32.0];
+    let mut button = super::ButtonSpring::default();
+    button.set(true, true, (0.0, false));
+    let down = button.transform(80.0, 0.9);
+    let [x, y, w, h] = down.rect(rect);
+    assert!(w / rect[2] > h / rect[3]);
+    assert!((x + w * 0.5 - 50.0).abs() < 1e-9);
+    assert!((y + h * 0.5 - 36.0).abs() < 1e-9);
+    assert!(down.radius(8.0) > 8.0 * down.scale);
+    button.drag((0.0, 0.0));
+    button.drag((100.0, 0.0));
+    let pulled = button.transform(90.0, 0.9);
+    assert!(pulled.rect(rect)[2] > w);
+    button.set(false, false, (90.0, false));
+    assert_eq!(button.transform(90.0, 0.9).rect(rect), pulled.rect(rect));
+    assert_eq!(button.transform(400.0, 0.9).rect(rect), rect);
+    button.set(true, true, (410.0, true));
+    assert_eq!(button.transform(410.0, 0.9).rect(rect), rect);
+}
+
+#[test]
+fn press_matches_the_interactive_spring_at_a_quarter_cycle() {
+    let mut press = PressBounce::default();
+    press.hold(0.0, 0.85, false);
+    let ratio = 0.86_f64;
+    let damped = (1.0 - ratio * ratio).sqrt();
+    let quarter_ms = 150.0 / (4.0 * damped);
+    let expected = 1.0 - ratio / damped * (-std::f64::consts::FRAC_PI_2 * ratio / damped).exp();
+    assert!((press.weight(quarter_ms) - expected).abs() < 1e-9);
+    assert!(press.animating(quarter_ms));
+    assert!(!press.animating(250.0));
+    assert_eq!(press.weight(250.0), 1.0);
+}
+
+#[test]
+fn button_reversals_preserve_position_and_velocity() {
+    let mut hover = ValueTween::default();
+    hover.set_button(1.0, 0.0, 170.0);
+    let step = 0.001;
+    let position = hover.value(35.0);
+    let velocity = (position - hover.value(35.0 - step)) / step;
+    hover.set_button(0.0, 35.0, 170.0);
+    assert_eq!(hover.value(35.0), position);
+    assert!(((hover.value(35.0 + step) - position) / step - velocity).abs() < 1e-5);
+    assert_eq!(hover.value(205.0), 0.0);
+    hover.set_button(1.0, 210.0, 170.0);
+    assert!(hover.set_button(1.0, 230.0, 0.0));
+    assert_eq!(hover.value(230.0), 1.0);
+    assert!(!hover.animating(230.0));
+
+    let mut press = PressBounce::default();
+    press.hold(0.0, 0.9, false);
+    let position = press.weight(80.0);
+    let velocity = (position - press.weight(80.0 - step)) / step;
+    press.release(80.0);
+    assert_eq!(press.weight(80.0), position);
+    assert!(((press.weight(80.0 + step) - position) / step - velocity).abs() < 1e-5);
+    let position = press.weight(120.0);
+    let velocity = (position - press.weight(120.0 - step)) / step;
+    press.hold(120.0, 0.9, false);
+    assert_eq!(press.weight(120.0), position);
+    assert!(((press.weight(120.0 + step) - position) / step - velocity).abs() < 1e-5);
+}
+
+#[test]
 fn press_bounce_squishes_rebounds_and_settles_to_idle() {
     let mut bounce = PressBounce::default();
     assert!(!bounce.animating(0.0));
     assert!((bounce.scale(0.0, 1.0) - 1.0).abs() < 1e-9);
     bounce.trigger(100.0, 0.82, false);
     assert!(bounce.animating(100.0));
-    assert!((bounce.scale(180.0, 1.0) - 0.82).abs() < 1e-6);
-    assert!(bounce.scale(345.0, 1.0) > 1.0);
+    assert!((0.82..0.85).contains(&bounce.scale(180.0, 1.0)));
+    assert!(bounce.scale(260.0, 1.0) > 1.0);
     assert!(!bounce.animating(430.0));
     assert!((bounce.scale(430.0, 1.0) - 1.0).abs() < 1e-9);
     bounce.trigger(500.0, 0.82, true);
     assert!(!bounce.animating(500.0));
     bounce.trigger(600.0, 0.85, false);
-    assert!((bounce.scale(680.0, 1.12) - 0.85).abs() < 1e-6);
+    assert!((0.85..0.89).contains(&bounce.scale(680.0, 1.12)));
     assert!((bounce.scale(930.0, 1.12) - 1.12).abs() < 1e-9);
+}
+
+#[test]
+fn button_hover_and_fast_tap_retarget_without_jumps_or_idle_frames() {
+    let mut button = super::ButtonSpring::default();
+    button.set(true, false, (0.0, false));
+    assert!(button.scale(55.0, 0.9) > 1.05);
+    let mid = button.scale(75.0, 0.9);
+    button.set(true, true, (75.0, false));
+    assert_eq!(button.scale(75.0, 0.9), mid);
+    button.set(true, false, (76.0, false));
+    assert!(button.scale(140.0, 0.9) < 0.94);
+    assert!(button.scale(245.0, 0.9) > 1.05);
+    assert!(!button.animating(400.0));
+    assert!((button.scale(400.0, 0.9) - 1.05).abs() < 1e-9);
+    button.set(true, true, (401.0, false));
+    button.set(true, true, (420.0, true));
+    assert_eq!(button.scale(420.0, 0.9), 1.0);
+    assert!(!button.animating(420.0));
+}
+
+#[test]
+fn captured_buttons_settle_independently_and_clear_on_reduced_motion() {
+    let mut buttons = super::ButtonSprings::default();
+    buttons.sync(Some(&1), Some(&1), false);
+    buttons.drag((0.0, 0.0));
+    buttons.drag((9.0, 3.0));
+    buttons.advance(0.1, false);
+    buttons.sync(Some(&2), None, false);
+    buttons.advance(0.10, false);
+    assert!(buttons.transform(&1, 0.9).offset.0 < 0.0);
+    assert_eq!(buttons.transform(&2, 0.9).offset, (0.0, 0.0));
+    assert!(buttons.transform(&2, 0.9).scale > 1.0);
+    buttons.advance(0.2, false);
+    assert!(!buttons.moving());
+    assert_eq!(buttons.transform(&1, 0.9), Default::default());
+    buttons.sync(Some(&2), Some(&2), true);
+    assert_eq!(buttons.transform(&2, 0.9), Default::default());
+}
+
+#[test]
+fn held_button_resists_drag_and_springs_back_on_release() {
+    let mut bounce = PressBounce::default();
+    bounce.hold(10.0, 0.85, false);
+    bounce.drag((20.0, 40.0));
+    bounce.drag((30.0, 30.0));
+    let near = bounce.offset(100.0);
+    assert!(near.0 > 0.0 && near.1 < 0.0);
+    bounce.drag((1020.0, -960.0));
+    let far = bounce.offset(500.0);
+    assert!(near.0 < far.0 && far.0.hypot(far.1) < 4.0);
+    assert_eq!(bounce.scale(500.0, 1.0), 0.85);
+    assert!(!bounce.animating(500.0));
+    bounce.release(500.0);
+    assert_eq!(bounce.offset(500.0), far);
+    assert!(bounce.offset(600.0).0 < 0.0);
+    assert_eq!(bounce.offset(800.0), (0.0, 0.0));
+    assert!(!bounce.animating(800.0));
 }
 
 #[test]
@@ -1023,6 +1194,8 @@ fn flying_cover_expand_tracks_live_width_and_fades_compact_music() -> crate::Res
     assert!((left_gap - 12.0).abs() < 1e-5);
     assert!(cover_mid.shadow_opacity > 0.0 && cover_mid.shadow_opacity < 0.5);
     assert!(cover_mid.pin_size > 12.0 && cover_mid.pin_size < 18.0);
+    assert_eq!(fly_e0.radius, 6.0);
+    assert!(cover_mid.radius > 6.0 && cover_mid.radius < 14.0);
     assert!(view.frame(1400.0).music.is_none());
     Ok(())
 }

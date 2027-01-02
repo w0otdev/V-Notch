@@ -374,7 +374,7 @@ impl SearchSession<'_> {
         self.shell.editor = Some(preferences::Dialog::new(
             self.shell.host.hwnd,
             (self.launch.prefs.clone(), item, icon),
-            (&view.loc, view.accent),
+            (&view.loc, view.accent, self.model.liquid_glass()),
             (super::elapsed_ms(self.epoch), self.model.reduced),
         )?);
         self.launch.dialog = true;

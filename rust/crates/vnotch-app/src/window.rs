@@ -114,6 +114,7 @@ mod settings_win32;
 #[path = "spotlight.rs"]
 mod spotlight;
 use notch_handoff::NotchOwner;
+pub(crate) use spotlight::{Glide, Scalar, draw_solid_trash};
 #[path = "system_tray_win32.rs"]
 mod system_tray_win32;
 #[path = "timer_win32.rs"]
@@ -438,9 +439,16 @@ fn release_pointer(hwnd: HWND, clicked: bool) -> bool {
 }
 
 fn media_local_point(frame: &Frame, view: &MainView, (x, y): (f64, f64)) -> (f64, f64) {
+    let (sx, sy) = crate::motion::liquid_axes(1.0 + frame.media_scale_delta);
+    let (pivot_x, pivot_y) = frame.media_pivot(frame.width, view.island);
     let dx = (frame.width - crate::render::media_content_width(frame, view)) * 0.5 + frame.media_x;
-    let dy = frame.content_y + if view.island { 3.5 } else { 0.0 } + frame.playback_y - 4.0;
-    (x - dx, y - dy)
+    let dy =
+        frame.content_y + frame.media_y + if view.island { 3.5 } else { 0.0 } + frame.playback_y
+            - 4.0;
+    (
+        (x - pivot_x) / sx + pivot_x - dx,
+        (y - pivot_y) / sy + pivot_y - dy,
+    )
 }
 
 fn align_popup(position: &mut WINDOWPOS, anchor: POINT) {
@@ -822,14 +830,17 @@ impl Surface {
         self.upload_main((frame, view), dirty, startup)
     }
 
-    fn present(&self, hwnd: HWND, center: POINT, opacity: f64) -> Result<()> {
+    fn present(&mut self, hwnd: HWND, center: POINT, opacity: f64, frame: &Frame) -> Result<()> {
         let position = POINT {
             x: center.x - self.size.cx / 2,
             y: center.y,
         };
         ANCHOR.set(Some(position));
-        self.show_at(hwnd, position, super::render::byte(opacity * 255.0))?;
-        Ok(())
+        let alpha = super::render::byte(opacity * 255.0);
+        if let Some(glass) = self.renderer.composition(frame, self.mirror_x) {
+            return self.present_glass((hwnd, position, alpha), &glass, |r| Some((&r.surface, glass.rows)));
+        }
+        self.show_at(hwnd, position, alpha)
     }
 
     fn set_hit_area(&self, center: POINT, frame: &Frame, island: bool) {
@@ -1094,6 +1105,7 @@ struct Preview {
     page_input: PageInput,
     preferences: super::settings::Preferences,
     invisible_shortcut: crate::tray_hotkey::Registration,
+    shortcuts: crate::tray_hotkey::Shortcuts,
     updates: update_win32::Session,
     workers: Workers,
     status: StatusSessions,
@@ -1137,6 +1149,7 @@ fn create_preview(
         page_input: PageInput::default(),
         preferences,
         invisible_shortcut: crate::tray_hotkey::Registration::default(),
+        shortcuts: crate::tray_hotkey::Shortcuts::default(),
         updates: update_win32::Session::default(),
         workers: Workers::default(),
         status: StatusSessions::default(),
@@ -1253,7 +1266,9 @@ fn apply_visibility(hwnd: HWND, enabled: bool) {
 }
 
 fn reduce_motion(view: &MainView) -> bool {
-    system_reduces_motion() || view.battery.reading().is_some_and(|b| b.is_battery_saver)
+    view.settings.reduce_motion
+        || system_reduces_motion()
+        || view.battery.reading().is_some_and(|b| b.is_battery_saver)
 }
 
 fn system_reduces_motion() -> bool {
@@ -1490,6 +1505,11 @@ impl Preview {
                 if !matches!(hit, crate::notes::Hit::Field(_)) {
                     self.play_cue(vnotch_core::audio::InteractionCue::Click);
                     self.view.notes.activate(hit, now);
+                    if self.page_input.double_click && matches!(hit, crate::notes::Hit::Row(_)) {
+                        self.view
+                            .notes
+                            .activate(crate::notes::Hit::Field(crate::notes::Field::Title), now);
+                    }
                 }
             }
             PageButton::Settings => {
@@ -1524,11 +1544,6 @@ impl Preview {
         if self.panels.system_menu_open() {
             self.dismiss_system_menu(now);
         }
-        if matches!(id, 2 | 4) {
-            self.view
-                .controls
-                .trigger_press(id, now, self.reduced_motion);
-        }
         self.play_cue(vnotch_core::audio::InteractionCue::Menu);
         match id {
             0 => self.status_menus().toggle_bluetooth(now)?,
@@ -1559,6 +1574,9 @@ impl Preview {
         self.gestures.set_reduced(reduced);
         if let Some(spotlight) = &mut self.panels.spotlight {
             spotlight.set_reduced_motion(reduced);
+        }
+        if let Some(translation) = &mut self.panels.translation {
+            translation.set_reduced_motion(reduced);
         }
         changed
     }

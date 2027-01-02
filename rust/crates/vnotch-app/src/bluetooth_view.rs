@@ -5,7 +5,7 @@ use crate::canvas::{Canvas, Color, Target, WHITE, tint};
 use crate::clock::Clip;
 use crate::menu_motion::{
     Highlight, HoverMap, PanelHeight, PressState, SCROLL, Scrollbar, Tween, draw_curved_rim,
-    with_scale,
+    with_button,
 };
 use crate::motion::SoftSpring;
 use crate::power_view::{LEFT, TOP, divider, shell};
@@ -255,9 +255,11 @@ impl Controls {
             }
             self.radio_enabled.set(radio_alpha, 0.140);
             if keyboard {
+                self.press.hover(None);
                 self.hover.snap(menu.focus);
             } else {
                 self.hover.select(menu.focus, 0.150);
+                self.press.hover(menu.focus);
             }
         } else {
             self.initialized = true;
@@ -430,6 +432,10 @@ impl View {
         let index = round(((y - self.top + menu.offset) / menu.row()).floor());
         Some(Action::Device(usize::try_from(index).ok()?))
     }
+    pub fn drag_button(&mut self, point: (f64, f64)) -> bool {
+        self.controls.press.drag(point)
+    }
+
     pub fn set_pressed(&mut self, action: Option<Action>, wireless: bool) {
         self.controls.set_pressed(action, wireless);
     }
@@ -539,7 +545,7 @@ impl View {
         };
         if menu.wireless {
             draw_wireless_highlight(
-                &self.highlight,
+                (&self.highlight, self.controls.press.highlight()),
                 &mut canvas,
                 (self.top, self.scale, self.rtl),
                 (menu, wireless_in_list, scroll.is_some()),
@@ -598,12 +604,13 @@ impl View {
                     break;
                 }
                 if y >= self.top - 7.0 {
-                    let (press_scale, press_alpha) = self.controls.press.pose(Action::Device(i));
+                    let (button_transform, press_alpha) =
+                        self.controls.press.visual(Action::Device(i));
                     canvas.target.opacity = press_alpha;
-                    with_scale(
+                    with_button(
                         &mut canvas,
                         (menu.width() * 0.5, y - 9.256_667),
-                        press_scale,
+                        button_transform,
                         |canvas| {
                             style.leading(
                                 canvas,
@@ -649,13 +656,13 @@ impl View {
 }
 
 fn draw_wireless_highlight(
-    highlight: &Highlight,
+    (highlight, button): (&Highlight, crate::motion::ButtonTransform),
     canvas: &mut Canvas<'_>,
     (top, scale, rtl): (f64, f64, bool),
     (menu, in_list, has_scroll): (&Menu, bool, bool),
 ) -> Result<()> {
     if !in_list {
-        highlight.draw(canvas, menu.width(), 0.0);
+        highlight.draw(canvas, (menu.width(), 0.0), button);
         return Ok(());
     }
     let (saved_clip, saved_origin) = (canvas.target.clip, canvas.target.origin);
@@ -669,7 +676,7 @@ fn draw_wireless_highlight(
     } else {
         menu.width()
     };
-    highlight.draw(canvas, width, 0.0);
+    highlight.draw(canvas, (width, 0.0), button);
     (canvas.target.clip, canvas.target.origin) = (saved_clip, saved_origin);
     Ok(())
 }
@@ -749,51 +756,48 @@ impl Style<'_> {
         let radio_t = self.controls.radio_color.value();
         let radio_focus =
             f64::from(self.keyboard_focus && menu.available && menu.focus == Some(Action::Radio));
-        let (radio_scale, _) = self.controls.press.pose(Action::Radio);
+        let (radio_transform, _) = self.controls.press.visual(Action::Radio);
         let thumb = self.controls.thumb();
         let radio_left = self.x(256.0, 46.0);
         canvas.target.opacity = self.controls.radio_enabled.value();
-        with_scale(canvas, (radio_left + 23.0, 46.0), radio_scale, |canvas| {
-            canvas.group([radio_left, 32.0, 46.0, 28.0], |c| {
-                if radio_focus > 1e-4 {
-                    draw_curved_rim(
-                        c,
-                        [radio_left, 32.0, 46.0, 28.0],
-                        (14.0, 1.0),
-                        (WHITE, radio_focus),
-                    );
-                }
-                c.fill(
-                    [self.x(258.0, 42.0), 34.0, 42.0, 24.0],
-                    12.0,
-                    tint([64; 3], self.accent, radio_t),
-                );
-                c.fill(
-                    [self.x(261.0 + thumb, 18.0), 37.0, 18.0, 18.0],
-                    9.0,
-                    tint(WHITE, [34, 37, 45], radio_t),
-                );
-            });
+        let radio = [radio_left, 32.0, 46.0, 28.0];
+        let bounds = radio_transform.rect(radio);
+        canvas.group(bounds, |c| {
+            if radio_focus > 1e-4 {
+                draw_curved_rim(c, bounds, (bounds[3] * 0.5, 1.0), (WHITE, radio_focus));
+            }
+            let track = radio_transform.child_rect(radio, [self.x(258.0, 42.0), 34.0, 42.0, 24.0]);
+            c.fill(track, track[3] * 0.5, tint([64; 3], self.accent, radio_t));
+            let knob = crate::motion::liquid_thumb(
+                [self.x(261.0 + thumb, 18.0), 37.0, 18.0, 18.0],
+                thumb / 18.0,
+            );
+            let knob = radio_transform.child_rect(radio, knob);
+            c.fill(
+                knob,
+                knob[2].min(knob[3]) * 0.5,
+                tint(WHITE, [34, 37, 45], radio_t),
+            );
         });
         canvas.target.opacity = 1.0;
         let settings_hover = self.controls.hover.value(Action::Settings);
-        let (set_scale, set_alpha) = self.controls.press.pose(Action::Settings);
+        let (settings_transform, set_alpha) = self.controls.press.visual(Action::Settings);
         for top in [69.0, 109.513_333] {
             canvas.fill([16.0, top, 286.0, 1.0], 0.0, [38; 3]);
         }
         canvas.target.opacity = set_alpha;
-        with_scale(
+        if settings_hover > 1e-4 {
+            canvas.fill(
+                settings_transform.rect([16.0, 70.0, 286.0, 39.513_333]),
+                settings_transform.radius(6.0),
+                tint([0; 3], [18; 3], settings_hover),
+            );
+        }
+        with_button(
             canvas,
             (self.menu.width() * 0.5, 89.756_667),
-            set_scale,
+            settings_transform,
             |canvas| -> Result<()> {
-                if settings_hover > 1e-4 {
-                    canvas.fill(
-                        [16.0, 70.0, 286.0, 39.513_333],
-                        6.0,
-                        tint([0; 3], [18; 3], settings_hover),
-                    );
-                }
                 self.leading(
                     canvas,
                     &self.locale.get("battery.wireless.bluetoothSettings"),
@@ -839,20 +843,30 @@ impl Style<'_> {
         glyph: (&GrayImage, u32),
     ) -> Result<()> {
         let hover_t = self.controls.hover.value(action);
-        let (press_scale, press_alpha) = self.controls.press.pose(action);
-        let out = with_scale(canvas, (137.0, y), press_scale, |canvas| -> Result<()> {
-            canvas.target.opacity = press_alpha * 32.0 / 255.0;
-            canvas.fill([self.x(18.0, 24.0), y - 12.0, 24.0, 24.0], 12.0, WHITE);
-            canvas.target.opacity = press_alpha * (0.45 + 0.55 * hover_t);
-            canvas.icon(glyph, (self.x(30.0, 0.0), y), (1.0, 0.0, WHITE));
-            canvas.target.opacity = press_alpha;
-            self.leading(
-                canvas,
-                &self.locale.get(key),
-                (52.0, y, 192.0),
-                (13.0, WHITE),
-            )
-        });
+        let (button_transform, press_alpha) = self.controls.press.visual(action);
+        let (rect, center) = crate::menu_motion::row_badge(
+            button_transform,
+            (137.0, self.x(30.0, 0.0), y),
+            (24.0, button_transform.scale),
+        );
+        canvas.target.opacity = press_alpha * 32.0 / 255.0;
+        canvas.fill(rect, rect[2].min(rect[3]) * 0.5, WHITE);
+        canvas.target.opacity = press_alpha * (0.45 + 0.55 * hover_t);
+        canvas.morph_icon(1.0, glyph, center, (button_transform.scale, 0.0, WHITE));
+        let out = with_button(
+            canvas,
+            (137.0, y),
+            button_transform,
+            |canvas| -> Result<()> {
+                canvas.target.opacity = press_alpha;
+                self.leading(
+                    canvas,
+                    &self.locale.get(key),
+                    (52.0, y, 192.0),
+                    (13.0, WHITE),
+                )
+            },
+        );
         canvas.target.opacity = 1.0;
         out
     }
@@ -877,12 +891,27 @@ impl Style<'_> {
         device: &Device,
     ) -> Result<()> {
         let y = top + 18.0;
-        let (press_scale, press_alpha) = self.controls.press.pose(Action::Device(index));
-        let out = with_scale(
+        let (button_transform, press_alpha) = self.controls.press.visual(Action::Device(index));
+        let ink = if device.asleep { SECONDARY } else { WHITE };
+        let (rect, center) = crate::menu_motion::row_badge(
+            button_transform,
+            (self.menu.width() * 0.5, self.x(30.0, 0.0), y),
+            (24.0, button_transform.scale),
+        );
+        canvas.target.opacity = press_alpha * 32.0 / 255.0;
+        canvas.fill(rect, rect[2].min(rect[3]) * 0.5, WHITE);
+        canvas.target.opacity = press_alpha * self.device_opacity(index);
+        canvas.morph_icon(
+            1.0,
+            (self.icons, device.kind as u32),
+            center,
+            (button_transform.scale, 0.0, ink),
+        );
+        let out = with_button(
             canvas,
             (self.menu.width() * 0.5, y),
-            press_scale,
-            |canvas| self.wireless_row(canvas, (index, y, press_alpha), device),
+            button_transform,
+            |canvas| self.wireless_row(canvas, (ink, y, press_alpha), device),
         );
         canvas.target.opacity = 1.0;
         out
@@ -891,19 +920,10 @@ impl Style<'_> {
     fn wireless_row(
         &self,
         canvas: &mut Canvas<'_>,
-        (index, y, alpha): (usize, f64, f64),
+        (ink, y, alpha): (Color, f64, f64),
         device: &Device,
     ) -> Result<()> {
-        let ink = if device.asleep { SECONDARY } else { WHITE };
         let color = wireless_color(device);
-        canvas.target.opacity = alpha * 32.0 / 255.0;
-        canvas.fill([self.x(18.0, 24.0), y - 12.0, 24.0, 24.0], 12.0, WHITE);
-        canvas.target.opacity = alpha * self.device_opacity(index);
-        canvas.icon(
-            (self.icons, device.kind as u32),
-            (self.x(30.0, 0.0), y),
-            (1.0, 0.0, ink),
-        );
         canvas.target.opacity = alpha;
         let x = self.trailing(
             canvas,
@@ -926,12 +946,17 @@ impl Style<'_> {
         device: &Device,
     ) -> Result<()> {
         let y = top + 23.82;
-        let (press_scale, press_alpha) = self.controls.press.pose(Action::Device(index));
-        let out = with_scale(
+        let (button_transform, press_alpha) = self.controls.press.visual(Action::Device(index));
+        self.device_badge(
+            canvas,
+            (index, top, press_alpha),
+            (device.kind as u32, button_transform),
+        );
+        let out = with_button(
             canvas,
             (self.menu.width() * 0.5, y),
-            press_scale,
-            |canvas| self.device_row(canvas, (index, top, press_alpha), device),
+            button_transform,
+            |canvas| self.device_row(canvas, (top, press_alpha), device),
         );
         canvas.target.opacity = 1.0;
         out
@@ -940,11 +965,10 @@ impl Style<'_> {
     fn device_row(
         &self,
         canvas: &mut Canvas<'_>,
-        (index, top, alpha): (usize, f64, f64),
+        (top, alpha): (f64, f64),
         device: &Device,
     ) -> Result<()> {
         let y = top + 23.82;
-        self.device_badge(canvas, (index, top, alpha), device.kind as u32);
         canvas.target.opacity = alpha;
         let color = if device.percent.is_some_and(|v| v <= 20) {
             [255, 69, 0]
@@ -969,22 +993,22 @@ impl Style<'_> {
         &self,
         canvas: &mut Canvas<'_>,
         (index, top, alpha): (usize, f64, f64),
-        kind: u32,
+        (kind, button): (u32, crate::motion::ButtonTransform),
     ) {
         let y = top + 23.82;
-        canvas.target.opacity = alpha;
-        let badge = 30.0;
-        let half = badge * 0.5;
-        canvas.fill(
-            [self.x(36.0 - half, badge), y - half, badge, badge],
-            half,
-            self.accent,
+        let (rect, center) = crate::menu_motion::row_badge(
+            button,
+            (self.menu.width() * 0.5, self.x(36.0, 0.0), y),
+            (30.0, button.scale),
         );
+        canvas.target.opacity = alpha;
+        canvas.fill(rect, rect[2].min(rect[3]) * 0.5, self.accent);
         canvas.target.opacity = alpha * self.device_opacity(index);
-        canvas.icon(
+        canvas.morph_icon(
+            1.0,
             (self.icons, 7 + kind),
-            (self.x(36.0, 0.0), y),
-            (1.0, 0.0, [34, 37, 45]),
+            center,
+            (button.scale, 0.0, [34, 37, 45]),
         );
     }
 }

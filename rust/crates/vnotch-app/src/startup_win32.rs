@@ -105,6 +105,8 @@ fn start_media(host: &mut Preview, settings: &NotchSettings) {
 
 fn start_content(host: &mut Preview, settings: &NotchSettings) {
     host.clipboard.configure(host.hwnd, settings, host.probe);
+    host.shortcuts
+        .configure((!host.probe).then_some(host.hwnd as i64), settings);
     host.tray_session().register_ole_drop();
     host.workers.weather.configure(
         (host.hwnd, host.probe),

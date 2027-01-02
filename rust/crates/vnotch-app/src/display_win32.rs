@@ -44,6 +44,7 @@ mod tests {
             handoff: None,
             outgoing: None,
             morph: StatusMenuMorph::default(),
+            glass: Default::default(),
             closing: None,
             last_bounds: None,
             last: 0.0,
@@ -293,8 +294,14 @@ impl Session {
         let dirty = popup.flag(DISP_DIRTY) || popup.view.moving() || blink;
         popup.set_flag(DISP_DIRTY, dirty);
         popup.view.advance_with_reduced(dt, reduced);
-        popup.view.set_morphing(popup.morph.moving());
+        popup
+            .view
+            .set_morphing(popup.glass.enabled() || popup.morph.moving());
         if popup.flag(DISP_DIRTY) {
+            let _overlay = popup
+                .glass
+                .enabled()
+                .then(crate::canvas::GlassOverlay::begin);
             popup.view.draw(&popup.menu, locale, accent)?;
         }
         Ok(Some(dt))
@@ -387,6 +394,7 @@ pub(super) struct Popup {
     handoff: Option<StatusMenuHandoff>,
     outgoing: Option<panel::OutgoingWindow>,
     morph: StatusMenuMorph,
+    glass: super::glass_win32::MenuGlass,
     closing: Option<panel::CloseFade>,
     last_bounds: Option<RECT>,
     last: f64,
@@ -427,6 +435,23 @@ impl Popup {
             (pose.scale_x * scale, pose.scale_y * scale),
             self.morph.current_size(target),
         );
+        if self.glass.enabled() {
+            let first = self.surface.is_none();
+            let redraw = self.flag(DISP_DIRTY);
+            let shown = self.glass.present(
+                (self.hwnd, &mut self.surface),
+                (&self.view.image, redraw),
+                (bounds, (LEFT, TOP)),
+            )?;
+            self.set_flag(DISP_DIRTY, false);
+            self.last_bounds = Some(shown);
+            *current = Some(shown);
+            if first {
+                panel::show(self.hwnd);
+                self.outgoing = None;
+            }
+            return Ok(());
+        }
         if !changed && current.is_some_and(|b| b.left == bounds.left && b.top == bounds.top) {
             return Ok(());
         }
@@ -498,6 +523,7 @@ impl Popup {
             handoff,
             outgoing,
             morph: StatusMenuMorph::default(),
+            glass: Default::default(),
             closing: None,
             last_bounds: None,
             last,
@@ -531,7 +557,8 @@ impl Popup {
     fn capture_handoff(&self, scale: f64) -> Option<StatusMenuHandoff> {
         let bounds = self.closing.is_none().then_some(self.last_bounds?)?;
         Some(panel::capture_handoff(
-            self.morph.presented(&self.view.image),
+            self.glass
+                .handoff_controls(self.morph.presented(&self.view.image)),
             (bounds, scale),
             self.pose,
             self.morph.velocity(),
@@ -542,6 +569,7 @@ impl Popup {
         self.closing.is_some()
             || !self.flag(DISP_SETTLED)
             || self.morph.moving()
+            || self.glass.moving()
             || self.caret_blinking()
     }
 
@@ -953,6 +981,7 @@ impl Popup {
         if msg.message == WM_LBUTTONDOWN {
             let _ = self.view.set_highlight_latch(false);
             self.pointer_down(hit, x)?;
+            self.view.drag_button((x, y));
         }
         if let Some(action @ (Action::Brightness | Action::Strength)) = self.pressed {
             return Ok((
@@ -971,6 +1000,9 @@ impl Popup {
         }
         if msg.message == WM_MOUSEMOVE {
             self.pointer_move((x, y), hit);
+            if self.view.drag_button((x, y)) {
+                self.set_flag(DISP_DIRTY, true);
+            }
         }
         Ok((None, None))
     }
@@ -992,7 +1024,7 @@ fn display_pos(frame: &Frame, offset: f64, pose: MenuSurfaceMotionState, scale: 
 impl Session {
     fn present_menu(
         &mut self,
-        panel::MenuFrame {
+        context @ panel::MenuFrame {
             frame,
             offset,
             now,
@@ -1001,10 +1033,23 @@ impl Session {
             scale,
             settings,
             locale,
+            live,
         }: panel::MenuFrame<'_>,
         bounds: &mut Option<RECT>,
     ) -> Result<()> {
         let work = panel::work_area(center)?;
+        if let Some(popup) = &mut self.popup
+            && popup.glass.sync(
+                (popup.hwnd, scale, now),
+                (settings, reduced, live),
+                context.button(panel::StatusMenu::Display),
+                &mut popup.handoff,
+            )?
+        {
+            popup.morph = StatusMenuMorph::default();
+            popup.pose = panel::initial_motion(true);
+            popup.set_flag(DISP_DIRTY, true);
+        }
         let Some(dt) = self.step_view((now, reduced), locale, &settings.accent_color)? else {
             return Ok(());
         };
@@ -1096,11 +1141,18 @@ impl StatusMenus<'_> {
             return Ok(());
         };
         if let Some(fade) = popup.closing {
-            if fade.paint(
-                (&mut popup.pose, popup.last_bounds),
-                (popup.hwnd, &mut popup.surface),
-                ((&popup.morph, &popup.view.image), (now, self.surface.scale)),
-            )? {
+            let done = if popup.glass.enabled() {
+                popup
+                    .glass
+                    .close((popup.hwnd, &mut popup.surface), &popup.view.image, now)?
+            } else {
+                fade.paint(
+                    (&mut popup.pose, popup.last_bounds),
+                    (popup.hwnd, &mut popup.surface),
+                    ((&popup.morph, &popup.view.image), (now, self.surface.scale)),
+                )?
+            };
+            if done {
                 panel::StatusMenu::Display.close(self);
             }
             return Ok(());

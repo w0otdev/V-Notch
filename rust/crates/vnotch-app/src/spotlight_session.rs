@@ -24,6 +24,10 @@ pub(super) struct Session {
 }
 
 impl Session {
+    pub(super) fn needs_glass_redraw(&self) -> bool {
+        self.open && self.handoff.is_none() && self.frame.get().is_none()
+    }
+
     fn begin_open(&mut self) {
         self.id = self.id.wrapping_add(1);
         self.open = true;
@@ -123,6 +127,8 @@ impl WindowSession<'_> {
                 now,
             )
         {
+            self.scene.glass.receive(self.scene.frame.surface.as_mut());
+            self.scene.glass.clear(None);
             return Ok(());
         }
         self.park()
@@ -282,6 +288,8 @@ impl WindowSession<'_> {
         self.scene.model.prompt_reveal_at = None;
         self.scene.model.provider_menu = None;
         self.scene.model.context_menu = None;
+        self.scene.model.closing_context = None;
+        self.scene.model.closing_provider = None;
         self.scene.model.transcript_sel = None;
         self.scene.model.morph_snapshot = None;
         self.scene.glass.open_snapshot = None;

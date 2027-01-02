@@ -398,7 +398,7 @@ impl PageActions<'_> {
     pub(super) fn edit_control(
         &mut self,
         action: Action,
-        (point, rect): ((f64, f64), crate::canvas::Rect),
+        (point, mut rect): ((f64, f64), crate::canvas::Rect),
         store: &crate::settings::Preferences,
     ) -> Result<Effect> {
         match action {
@@ -413,6 +413,10 @@ impl PageActions<'_> {
                 return Ok(self.input.choice_effect(kind, changed));
             }
             Action::Slider(slider) => {
+                let (min, max, _) = slider.range();
+                let value = slider.read(&self.input.editor.data);
+                let fraction = f64::from(value - min) / f64::from(max - min);
+                rect = crate::settings_view::SettingsView::slider_travel(rect, fraction, point.0);
                 self.input.editor.input.drag = Some((rect, slider));
                 self.input
                     .ui

@@ -149,7 +149,7 @@ impl FlyingMorph {
         Some(FlyingCover {
             center: (cx, cy),
             size,
-            radius: mix(r0, r1, r_eased),
+            radius: super::liquid_bounds((s0, s0, r0), (s1, s1, r1), r_eased).2,
             alpha: 1.0,
             shadow_opacity,
             pin_size,

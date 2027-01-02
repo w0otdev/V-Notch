@@ -100,7 +100,11 @@ impl KeyboardFocus<'_> {
     }
 
     pub(super) fn close_providers(&mut self) {
-        if self.model.provider_menu.take().is_some() {
+        if let Some(menu) = self.model.provider_menu.take() {
+            if menu.liquid && !self.model.reduced {
+                let alpha = menu.motion.opacity;
+                self.model.closing_provider = Some((menu, super::elapsed_ms(self.epoch), alpha));
+            }
             self.host.release_capture();
             self.model.hover = None;
             let dur = if self.model.reduced { 0. } else { 180. };
@@ -137,7 +141,11 @@ impl WindowSession<'_> {
         if !self.shell.visibility.open || self.launch.dialog {
             return Ok(());
         }
-        if self.scene.model.context_menu.take().is_some() {
+        if self
+            .scene
+            .model
+            .dismiss_context(super::elapsed_ms(self.epoch))
+        {
             self.shell.host.release_capture();
         } else if self.scene.model.provider_menu.is_some() {
             self.conversation().keyboard_focus().close_providers();
@@ -380,7 +388,9 @@ impl SpotlightKeys<'_> {
                     self.input.search_session().run_context_action(action)?;
                 }
             }
-            VK_ESCAPE => self.input.model.context_menu = None,
+            VK_ESCAPE => {
+                self.input.model.dismiss_context(now);
+            }
             _ => {}
         }
         Ok(true)

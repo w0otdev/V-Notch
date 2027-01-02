@@ -9,7 +9,9 @@ use super::redraw::{StaticRedraw, StaticScene};
 use super::shell::ShellPainter;
 use super::spectrum::SpectrumLayer;
 use super::{Renderer, WIDTH, media_content_width, playback};
+use crate::canvas::Color;
 use crate::motion::{Frame, MainView};
+use crate::widgets::Widgets;
 use windows_sys::Win32::Foundation::SYSTEMTIME;
 
 pub(super) struct Scene<'a> {
@@ -27,6 +29,7 @@ impl Scene<'_> {
             time,
             view,
         } = *self;
+        let idle = Widgets::prepare_idle(&mut renderer.widgets, renderer.dpi, (frame, time), view)?;
         if !renderer.style.glass_enabled(renderer.glass.as_ref())
             && SpectrumLayer::bind(renderer).redraw(frame, &view.music, &view.playback.artwork)?
         {
@@ -47,17 +50,22 @@ impl Scene<'_> {
             );
         }
         renderer.cache.invalidate_scene();
-        if PrivacyLayer::bind(renderer).redraw(frame, top, &view.settings.idle_widget) {
+        if PrivacyLayer::bind(renderer).redraw(frame, top, idle.is_some()) {
             renderer.cache.tray_shell = None;
             return Ok(());
         }
         if self.redraw_tray_interior(renderer)? {
             return Ok(());
         }
-        self.draw_full(renderer, scene)
+        self.draw_full(renderer, scene, idle)
     }
 
-    fn draw_full(&self, renderer: &mut Renderer, scene: Option<StaticScene>) -> crate::Result<()> {
+    fn draw_full(
+        &self,
+        renderer: &mut Renderer,
+        scene: Option<StaticScene>,
+        idle: Option<(Color, f64)>,
+    ) -> crate::Result<()> {
         let Self { frame, top, .. } = *self;
         renderer.cache.tray_shell = None;
         renderer.cache.clear_previous_shell(&mut renderer.surface);
@@ -65,11 +73,12 @@ impl Scene<'_> {
             (!renderer.style.glass_enabled(renderer.glass.as_ref())).then(|| {
                 super::viewport::Viewport::from_renderer(renderer).shell_clip_bounds(frame, top)
             });
-        let result = self.draw_layers(renderer);
+        let result = self.draw_layers(renderer, idle.map_or(0.0, |(_, alpha)| alpha));
         renderer.active_clip = None;
         result?;
         ShellPainter::bind(renderer).shell(frame, top);
-        self.draw_foreground(renderer)?;
+        let _overlay = renderer.has_composed_glass().then(crate::canvas::GlassOverlay::begin);
+        self.draw_foreground(renderer, idle)?;
         self.capture_tray_shell(renderer);
         if !renderer
             .panels
@@ -83,22 +92,27 @@ impl Scene<'_> {
         Ok(())
     }
 
-    fn draw_foreground(&self, renderer: &mut Renderer) -> crate::Result<()> {
+    fn draw_foreground(
+        &self,
+        renderer: &mut Renderer,
+        idle: Option<(Color, f64)>,
+    ) -> crate::Result<()> {
         let Self {
-            frame,
-            top,
-            time,
-            view,
+            frame, top, view, ..
         } = *self;
         let ink = renderer.style.compact_ink;
         if playback::labels_over_fill(renderer, frame) {
             playback::compact_labels(renderer, frame, (top, Some(ink)), view)?;
         }
-        if frame.idle_alpha > 0.0 && view.settings.idle_widget != "none" {
-            let glass_ink = renderer.style.liquid_glass.then_some(ink);
-            CalendarPass::bind(renderer).idle_widgets(frame, time, view, glass_ink)?;
+        if let Some((plain_ink, alpha)) = idle {
+            let color = if renderer.style.liquid_glass {
+                ink
+            } else {
+                plain_ink
+            };
+            CalendarPass::bind(renderer).idle_widgets(frame, (color, alpha))?;
         }
-        PrivacyLayer::bind(renderer).draw(frame, top, &view.settings.idle_widget);
+        PrivacyLayer::bind(renderer).draw(frame, top, idle.is_some());
         Ok(())
     }
 
@@ -184,23 +198,23 @@ impl Scene<'_> {
             .is_some_and(|c| c.key == key)
     }
 
-    fn draw_layers(&self, renderer: &mut Renderer) -> crate::Result<()> {
-        let Self {
-            frame, top, view, ..
-        } = *self;
-        let ink = renderer.glass.as_ref().and_then(|_| {
-            let idle = view.settings.idle_widget != "none"
-                && view.settings.idle_opacity > 0.
-                && (!view.settings.idle_hover_only || view.hovered);
-            crate::glass::text_ink(frame, idle, renderer.style.compact_ink)
-        });
-        let shadow = renderer.style.glass_enabled(renderer.glass.as_ref())
-            && renderer.style.enable_shadow
-            && !frame.morphing
-            && frame.tray_alpha <= 0.0
-            && (frame.content_alpha > 0.0 || frame.nav_alpha > 0.0 || frame.music.is_some());
-        if shadow {
-            self.draw_content(renderer)?;
+    fn draw_layers(&self, renderer: &mut Renderer, idle: f64) -> crate::Result<()> {
+        let Self { frame, top, .. } = *self;
+        let ink = renderer
+            .glass
+            .as_ref()
+            .and_then(|_| crate::glass::text_ink(frame, idle, renderer.style.compact_ink));
+        let glass = renderer.style.glass_enabled(renderer.glass.as_ref());
+        let shadow_alpha = if glass && renderer.style.enable_shadow {
+            crate::glass::content_shadow_alpha(frame)
+        } else {
+            0.
+        };
+        if shadow_alpha > 0. || (glass && frame.handoff.is_some()) {
+            {
+                let _overlay = crate::canvas::GlassOverlay::begin();
+                self.draw_content(renderer)?;
+            }
             let left = (f64::from(WIDTH) - frame.width) * 0.5;
             let clip = super::viewport::Viewport::from_renderer(renderer).clip(
                 left,
@@ -211,14 +225,16 @@ impl Scene<'_> {
                 .content_shadow
                 .capture(&renderer.surface, clip, renderer.scale)?;
             ShellPainter::bind(renderer).paint_glass_backdrop(frame, top, ink);
+
             renderer.content_shadow.compose(
                 &mut renderer.surface,
                 clip,
-                (renderer.scale, 1.0 - frame.glass_shadow_fade),
+                (renderer.scale, shadow_alpha),
             );
             return Ok(());
         }
         ShellPainter::bind(renderer).paint_glass_backdrop(frame, top, ink);
+        let _overlay = renderer.has_composed_glass().then(crate::canvas::GlassOverlay::begin);
         self.draw_content(renderer)
     }
 

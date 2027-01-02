@@ -781,7 +781,7 @@ fn confirm_pointer(
             popup.track_leave()?;
             set_aux_cursor(u8::from(hit.is_some()));
             if d.hover == hit {
-                return Ok(false);
+                return Ok(d.drag_button(popup.point(msg.lParam)));
             }
             d.hover = hit;
         }
@@ -790,7 +790,11 @@ fn confirm_pointer(
             return Ok(d.pressed.take().is_some());
         }
         RELEASE => return Ok(false),
-        WM_LBUTTONDOWN => return Ok(confirm_press(popup, d, hit)),
+        WM_LBUTTONDOWN => {
+            let changed = confirm_press(popup, d, hit);
+            d.drag_button(popup.point(msg.lParam));
+            return Ok(changed);
+        }
         WM_LBUTTONUP => {
             popup.release();
             d.hover = hit;

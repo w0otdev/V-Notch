@@ -123,10 +123,11 @@ impl<'r> LyricsPass<'r> {
         (zoom, ink): (f64, [u8; 3]),
     ) {
         fill_layer_alpha(layer, ink);
+        let (sx, sy) = crate::motion::liquid_axes(zoom);
         let dst = self.viewport.clip(
-            left + 395.925 + (323.0 - 395.925) * zoom - 1.0,
-            y - 64.0 * zoom - 1.0,
-            (134.0 * zoom + 2.0, 126.0 * zoom + 2.0),
+            left + 395.925 + (323.0 - 395.925) * sx - 1.0,
+            y - 64.0 * sy - 1.0,
+            (134.0 * sx + 2.0, 126.0 * sy + 2.0),
         );
         let src_origin = (f64::from(clip.left), f64::from(clip.top));
         let pivot = (

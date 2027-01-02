@@ -1,6 +1,7 @@
 use super::canvas::{Color, Rect};
-use super::settings::{Preferences, Saved};
+use super::settings::{Preferences, QuickSetting, Saved};
 use super::settings_glass::{self, GlassField};
+use super::tray_hotkey::{Shortcut, Shortcuts};
 use vnotch_core::ai_usage::{AiAccountUsage, AiUsageState};
 use vnotch_core::i18n::LocaleService;
 use vnotch_core::platform::nav_tabs::{
@@ -24,6 +25,38 @@ use vnotch_rust::sys::m05::ai_usage::AiUsageCombinedSnapshot;
 mod tests {
     use super::*;
     use vnotch_core::platform::nav_tabs::DEFAULT_NAV_TABS;
+
+    #[test]
+    fn shortcut_capture_ignores_text_cancels_clears_and_retries_conflicts() {
+        let mut editor = Editor::new(&NotchSettings::default(), Section::Behavior);
+        let mut shortcuts = Shortcuts::default();
+        editor.edit(Action::Record(Shortcut::Microphone), 0.0);
+        assert!(editor.input.entry.is_none());
+        editor.insert_text("Ctrl+Alt+X");
+        assert!(editor.data.microphone_hotkey.is_empty());
+        assert!(!editor.record_hotkey(&mut shortcuts, None, (0, 0x4d)));
+        assert_eq!(
+            editor.hotkey_error(Shortcut::Microphone),
+            Some("clipboard.invalidHotkey")
+        );
+        assert!(editor.record_hotkey(&mut shortcuts, None, (3, 0x4d)));
+        assert_eq!(editor.data.microphone_hotkey, "Ctrl+Alt+M");
+        assert!(editor.input.recording.is_none());
+        editor.edit(Action::Record(Shortcut::Expand), 0.0);
+        assert!(!editor.record_hotkey(&mut shortcuts, None, (3, 0x4d)));
+        assert!(editor.data.expand_hotkey.is_empty());
+        assert_eq!(
+            editor.hotkey_error(Shortcut::Expand),
+            Some("settings.hotkey.duplicate")
+        );
+        editor.edit(Action::Record(Shortcut::Microphone), 0.0);
+        assert!(!editor.record_hotkey(&mut shortcuts, None, (0, 0x1b)));
+        assert!(editor.input.recording.is_none());
+        assert_eq!(editor.data.microphone_hotkey, "Ctrl+Alt+M");
+        editor.edit(Action::Record(Shortcut::Microphone), 0.0);
+        assert!(editor.record_hotkey(&mut shortcuts, None, (0, 0x2e)));
+        assert!(editor.data.microphone_hotkey.is_empty());
+    }
 
     #[test]
     fn query_edits_target_the_pending_selection_until_debounce() {
@@ -533,8 +566,15 @@ mod tests {
         };
         let mut editor = Editor::new(&NotchSettings::default(), Section::Behavior);
         let mut view = crate::settings_view::SettingsView::new(96)?;
-        editor.scroll = 1200.0;
         view.draw(&editor)?;
+        view.focus_matching(&mut editor, |action| {
+            let Action::Toggle(field) = action else {
+                return false;
+            };
+            let mut probe = NotchSettings::default();
+            *field(&mut probe) = true;
+            probe.enable_idle_auto_hide
+        })?;
         assert!(slider_for(&view, Slider::IdleDelay).is_none());
         let (rect, idle_toggle) = toggle_for(&view, |s| s.enable_idle_auto_hide).unwrap();
         assert!(matches!(
@@ -559,7 +599,7 @@ mod tests {
             view.hit((srect[0] + srect[2] * 0.5, srect[1] + srect[3] * 0.5)),
             Some((_, Action::Slider(Slider::NotificationDuration)))
         ));
-        for (position, ms) in [(0.0, 1500), (0.5, 8500), (1.0, 15000)] {
+        for (position, ms) in [(0.0, 1500), (0.5, 8250), (1.0, 15000)] {
             editor.edit(slider, position);
             assert_eq!(editor.data.notification_duration, ms);
         }
@@ -575,7 +615,7 @@ mod tests {
         let original = NotchSettings::default();
         let mut editor = Editor::new(&original, Section::Behavior);
         let delay = Slider::IdleDelay;
-        for (position, expected) in [(0.0, 100), (0.5, 15_100), (1.0, 30_000)] {
+        for (position, expected) in [(0.0, 100), (0.5, 15_050), (1.0, 30_000)] {
             editor.edit(Action::Slider(delay), position);
             assert_eq!(delay.read(&editor.data), expected);
         }
@@ -598,7 +638,7 @@ mod tests {
             assert_eq!(view.max_scroll > start, index != 0);
         }
         editor.edit(Action::Slider(Slider::IdleOpacity), 0.72);
-        assert_eq!(Slider::IdleOpacity.read(&editor.data), 70);
+        assert_eq!(Slider::IdleOpacity.read(&editor.data), 72);
         editor.edit(Action::Select(Choice::Idle, 9), 0.0);
         assert_eq!(editor.data.idle_widget, "both");
         let restored = editor.cancel();
@@ -1151,12 +1191,12 @@ mod tests {
         let settings = NotchSettings::default();
         let mut editor = Editor::new(&settings, Section::Appearance);
         editor.edit(Action::Slider(Slider::Width), 0.57);
-        assert_eq!(editor.data.width, 270);
+        assert_eq!(editor.data.width, 271);
         assert_eq!(editor.session.baseline().width, settings.width);
         editor.session.commit(&editor.data);
         editor.edit(Action::Slider(Slider::Width), 1.4);
         assert_eq!(editor.data.width, 400);
-        assert_eq!(editor.cancel().width, 270);
+        assert_eq!(editor.cancel().width, 271);
     }
 
     #[test]
@@ -1607,9 +1647,9 @@ impl Slider {
     }
 
     fn set(self, d: &mut NotchSettings, fraction: f64) {
-        let (min, max, step) = self.range();
-        let ticks = f64::from(max - min) / f64::from(step);
-        let value = min + round_to_i32_ties_even((fraction.clamp(0.0, 1.0) * ticks).round()) * step;
+        let (min, max, _) = self.range();
+        let offset = fraction.clamp(0.0, 1.0) * f64::from(max - min);
+        let value = min + round_to_i32_ties_even(offset.round());
         match self {
             Self::Glass(field) => field.edit(d, value),
             Self::IslandWidth => d.dynamic_island_width = value,
@@ -2109,7 +2149,7 @@ pub enum Entry {
     Number(usize),
     UsageColor(usize),
     City,
-    ClipboardHotkey,
+    Hotkey(Shortcut),
     Youtube,
     AiKey,
     AiModel,
@@ -2217,6 +2257,7 @@ pub enum Action {
     ClearHistory,
     Cleanup(crate::settings::Cleanup),
     Focus(Entry),
+    Record(Shortcut),
     Transfer(super::settings::Transfer),
     Page(Section),
     Swatch(usize, usize),
@@ -2299,6 +2340,7 @@ pub enum ModelStage {
     #[default]
     Idle,
     Connecting,
+    Runtime,
     Downloading,
     Verifying,
     Importing,
@@ -2826,6 +2868,7 @@ impl TextCursor {
 
 #[derive(Default)]
 pub struct HotkeyNotices {
+    pub errors: crate::tray_hotkey::Errors,
     pub invisible_registered: bool,
     pub spotlight_conflict: bool,
 }
@@ -2916,7 +2959,6 @@ pub struct Notices {
     pub log_cleared: Option<std::time::Instant>,
     pub backup_time: Option<String>,
     pub profile_status: Option<&'static str>,
-    pub hotkey_error: Option<&'static str>,
     pub transfer_status: Option<&'static str>,
 }
 
@@ -2944,6 +2986,8 @@ pub struct EditorInput {
     pub search: bool,
     query_cursor: TextCursor,
     pub entry: Option<Entry>,
+    pub recording: Option<Shortcut>,
+    recording_error: Option<&'static str>,
     notch_drafts: [Option<String>; 2],
     pub notch_invalid: [bool; 2],
     pub pending: Option<Pending>,
@@ -3729,6 +3773,14 @@ impl Editor {
         self.session.preview(&self.data);
     }
 
+    pub fn external_quick_setting(&mut self, setting: QuickSetting, enabled: bool) {
+        let mut baseline = self.session.baseline();
+        setting.apply(&mut baseline, enabled);
+        self.session.commit(&baseline);
+        setting.apply(&mut self.data, enabled);
+        self.session.preview(&self.data);
+    }
+
     pub fn external_languages(&mut self, languages: &crate::settings::TranslationLanguages) {
         let mut baseline = self.session.baseline();
         languages.apply(&mut baseline);
@@ -3774,9 +3826,6 @@ impl Editor {
         self.finish_input();
         if matches!(action, Action::Save(_) | Action::RestartNow) {
             self.data.clipboard_hotkey = self.data.clipboard_hotkey.trim().to_owned();
-            if self.input.entry == Some(Entry::ClipboardHotkey) {
-                self.input.entry = None;
-            }
         }
         let dismiss = matches!(action, Action::Dismiss | Action::Cpp26Details);
         let close = matches!(action, Action::Save(true));
@@ -3837,7 +3886,8 @@ impl Editor {
         self.youtube_visible = false;
         self.eye_elapsed = 0.300;
         self.input.keyboard_focus = None;
-        self.notices.hotkey_error = None;
+        self.notices.hotkeys.errors = [None; Shortcut::ALL.len()];
+        self.input.recording = None;
         self.notices.profile_status = None;
         self.reset_scroll();
         self.input.notch_drafts = [None, None];
@@ -3900,15 +3950,39 @@ impl Editor {
         }
     }
 
-    pub fn hotkey_hint(&self) -> &'static str {
-        if self.input.entry != Some(Entry::ClipboardHotkey)
-            && let Err(error) = crate::tray_hotkey::parse(&self.data.clipboard_hotkey)
-        {
-            return error;
+    pub fn hotkey_error(&self, kind: Shortcut) -> Option<&'static str> {
+        if self.input.recording == Some(kind) {
+            self.input.recording_error
+        } else {
+            self.notices.hotkeys.errors[kind as usize]
         }
-        self.notices
-            .hotkey_error
-            .unwrap_or("settings.clipboardHotkey.hint")
+    }
+
+    pub fn record_hotkey(
+        &mut self,
+        shortcuts: &mut Shortcuts,
+        hwnd: Option<i64>,
+        keys: (u32, u32),
+    ) -> bool {
+        let Some(kind) = self.input.recording else {
+            return false;
+        };
+        if keys == (0, 0x1b) {
+            self.input.recording = None;
+            return false;
+        }
+        match shortcuts.record(hwnd, (&self.data, kind), keys) {
+            Ok(text) => {
+                kind.set(&mut self.data, text);
+                self.input.recording = None;
+                self.notices.hotkeys.errors = shortcuts.errors;
+                self.session.preview(&self.data)
+            }
+            Err(error) => {
+                self.input.recording_error = Some(error);
+                false
+            }
+        }
     }
 
     fn ai_credentials(&self) -> (Option<&str>, &str) {
@@ -3949,7 +4023,7 @@ impl Editor {
                     })
             }
             Entry::City => &d.manual_city,
-            Entry::ClipboardHotkey => &d.clipboard_hotkey,
+            Entry::Hotkey(kind) => kind.value(d),
             Entry::Youtube => d.you_tube_api_key.as_deref().unwrap_or_default(),
             Entry::AiModel => model,
             Entry::AiKey => key.unwrap_or_default(),
@@ -3985,6 +4059,7 @@ impl Editor {
     }
 
     pub fn finish_input(&mut self) -> bool {
+        self.input.recording = None;
         match self.input.entry {
             Some(Entry::Number(_)) => self.finish_number(),
             Some(Entry::UsageColor(_)) => self.finish_usage_color(),
@@ -4147,11 +4222,6 @@ impl Editor {
                 false
             }
             Entry::NotchColor(border) => self.restore_notch_color(border, text),
-            Entry::ClipboardHotkey => {
-                self.notices.hotkey_error = None;
-                self.data.clipboard_hotkey = text;
-                false
-            }
             Entry::AiKey | Entry::AiModel if self.data.enable_spotlight => {
                 *self.ai_field(field) = text;
                 self.session.preview(&self.data)
@@ -4324,10 +4394,6 @@ impl Editor {
     fn edit_value(&mut self, field: Entry, text: &str) -> bool {
         let mut cursor = self.input.entry_cursor;
         let buffer = match field {
-            Entry::ClipboardHotkey => {
-                self.notices.hotkey_error = None;
-                &mut self.data.clipboard_hotkey
-            }
             Entry::AiKey | Entry::AiModel if self.data.enable_spotlight => self.ai_field(field),
             Entry::ExcludedApps if self.data.enable_live_translation => {
                 &mut self.data.translation_excluded_apps
@@ -4340,7 +4406,7 @@ impl Editor {
         };
         cursor.edit(buffer, text, Some(field));
         self.input.entry_cursor = cursor;
-        field != Entry::ClipboardHotkey && self.session.preview(&self.data)
+        self.session.preview(&self.data)
     }
 
     fn edit_notch_color(&mut self, border: bool, text: &str) -> bool {
@@ -4460,7 +4526,7 @@ impl Editor {
     fn reset_editor(&mut self) {
         self.youtube_visible = false;
         self.eye_elapsed = 0.300;
-        self.notices.hotkey_error = None;
+        self.notices.hotkeys.errors = [None; Shortcut::ALL.len()];
         self.notices.profile_status = None;
         self.notices.transfer_status = None;
         self.input.notch_drafts = [None, None];
@@ -4497,6 +4563,10 @@ impl Editor {
             }
             Action::Focus(field) => {
                 self.input.entry = Some(field);
+            }
+            Action::Record(kind) => {
+                self.input.recording = Some(kind);
+                self.input.recording_error = None;
             }
             Action::Input(border) => {
                 self.input.entry = Some(Entry::NotchColor(border));

@@ -96,12 +96,19 @@ impl<'a> CoverPainter<'a> {
             return;
         }
         let t = ((bounds.half - 11.0) / 40.0).clamp(0.0, 1.0);
-        let offset = (bounds.half - 2.0 - t) * zoom;
+        let offset = bounds.half - 2.0 - t;
+        let (sx, sy) = crate::motion::liquid_axes(zoom);
         let center = (
-            bounds.center.0 + offset * bounds.axes.0,
-            bounds.center.1 + offset * bounds.axes.1,
+            bounds.center.0 + offset * bounds.axes.0 * sx,
+            bounds.center.1 + offset * bounds.axes.1 * sy,
         );
-        let size = base_size * (0.8 + 0.2 * reveal) * zoom;
+        let pin = crate::motion::ButtonTransform::scaled((0.8 + 0.2 * reveal) * zoom);
+        let rect = pin.rect([
+            center.0 - base_size * 0.5,
+            center.1 - base_size * 0.5,
+            base_size,
+            base_size,
+        ]);
         let coords = Self::pin_coordinates(reveal);
         let clip = self
             .viewport
@@ -116,7 +123,7 @@ impl<'a> CoverPainter<'a> {
             origin: (0.0, 0.0),
             scale: self.viewport.scale,
         };
-        crate::settings_view::paint_media_pin(&mut target, &self.scratch.pin_shape, center, size);
+        crate::settings_view::paint_media_pin(&mut target, &self.scratch.pin_shape, rect);
     }
 
     pub(super) fn ensure_blurred_cover(
@@ -156,11 +163,12 @@ impl<'a> CoverPainter<'a> {
         bounds: CoverBounds,
         (scale, opacity, zoom): (f64, f64, f64),
     ) {
+        let bounds = bounds.morphed(scale);
         let ((cx, cy), (sx, sy)) = (bounds.center, bounds.axes);
         if opacity <= 0.0 || scale <= 0.0 || sx <= 0.0 || sy <= 0.0 || zoom <= 0.0 {
             return;
         }
-        let (half, radius) = (bounds.half * scale, bounds.radius * scale);
+        let (half, radius) = (bounds.half, bounds.radius);
         let factor = half * 2.0 * zoom / f64::from(image.width().max(image.height()));
         let (w, h) = (
             f64::from(image.width()) * factor,
@@ -185,12 +193,7 @@ impl<'a> CoverPainter<'a> {
             scale: self.viewport.scale,
             opacity,
         };
-        let scaled = CoverBounds {
-            half,
-            radius,
-            ..bounds
-        };
-        scaled.paint_rows(target, (image, w, h), &self.scratch.artwork_columns);
+        bounds.paint_rows(target, (image, w, h), &self.scratch.artwork_columns);
     }
 
     fn draw_cover_blurred(
@@ -226,7 +229,7 @@ impl<'a> CoverPainter<'a> {
         if opacity <= 0.0 {
             return;
         }
-        let cover_scale = frame.compact_hover.cover_scale * pose.cover_scale;
+        let cover_scale = pose.cover_scale;
         let (out_blur, in_blur) = compact_cover_blurs(frame, artwork, volume_blur, live_blur);
         let (outgoing, incoming) = crate::artwork::transition(frame.cover_elapsed);
         for (image, (alpha, zoom), radius) in [
@@ -311,13 +314,13 @@ impl<'a> CoverPainter<'a> {
     }
 
     pub(super) fn cover_rim(&mut self, bounds: CoverBounds, (zoom, opacity): (f64, f64)) {
+        let bounds = bounds.morphed(zoom);
         let (cx, cy) = bounds.center;
         let (sx, sy) = bounds.axes;
         if opacity <= 0.0 || zoom <= 0.0 || sx <= 0.0 || sy <= 0.0 {
             return;
         }
-        let half = bounds.half * zoom;
-        let radius = bounds.radius * zoom;
+        let (half, radius) = (bounds.half, bounds.radius);
         let columns = self
             .viewport
             .columns(cx - half * sx - 1.0, cx + half * sx + 1.0);
@@ -382,9 +385,16 @@ impl<'a> CoverPainter<'a> {
             } else {
                 self.compact_cover(frame, source, (bounds, blur));
             }
-            let pin_scale =
-                frame.compact_hover.cover_scale * pose.cover_scale * frame.transport.pin_scale;
-            self.media_pin(bounds, frame.pin, (cover_alpha, pin_scale));
+            let pin_scale = pose.cover_scale * frame.transport.pin_scale;
+            self.paint_pin(
+                bounds,
+                frame.pin,
+                (
+                    cover_alpha,
+                    pin_scale,
+                    12.0 * frame.compact_hover.cover_scale,
+                ),
+            );
         }
     }
 

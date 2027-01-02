@@ -2,7 +2,7 @@
 use crate::Result;
 use crate::canvas::{Canvas, Rect, Target};
 use crate::clock::Clip;
-use crate::motion::{exponential, progress};
+use crate::motion::{ButtonSpring, exponential, progress};
 use crate::render::byte;
 use crate::text::Font;
 use image::{Rgba, RgbaImage};
@@ -24,6 +24,8 @@ pub(crate) struct PointerFlags {
 pub(crate) struct ButtonMotion {
     pub hover: f64,
     pub press: f64,
+    pub spring: ButtonSpring,
+    pub now: f64,
 }
 
 pub(crate) fn step_scalar(
@@ -47,10 +49,8 @@ pub(crate) fn ease_out_cubic(t: f64) -> f64 {
     1.0 - c * c * c
 }
 
-pub(crate) fn scaled_rect([x, y, w, h]: Rect, scale: f64) -> Rect {
-    let nw = w * scale;
-    let nh = h * scale;
-    [x + (w - nw) * 0.5, y + (h - nh) * 0.5, nw, nh]
+pub(crate) fn scaled_rect(rect: Rect, scale: f64) -> Rect {
+    crate::motion::ButtonTransform::scaled(scale).rect(rect)
 }
 
 impl ButtonMotion {
@@ -59,6 +59,9 @@ impl ButtonMotion {
     }
 
     pub(crate) fn advance_timed(&mut self, flags: PointerFlags, dt: f64, timing: [f64; 4]) -> bool {
+        self.spring
+            .set(flags.hovered, flags.pressed, (self.now, flags.reduced));
+        self.now += dt.max(0.0) * 1000.0;
         if flags.reduced {
             self.hover = if flags.hovered { 1.0 } else { 0.0 };
             self.press = if flags.pressed { 1.0 } else { 0.0 };
@@ -66,7 +69,7 @@ impl ButtonMotion {
         }
         let h = step_scalar(&mut self.hover, flags.hovered, (timing[0], timing[1]), dt);
         let p = step_scalar(&mut self.press, flags.pressed, (timing[2], timing[3]), dt);
-        h || p
+        h || p || self.spring.animating(self.now)
     }
 
     pub(crate) fn moving(self, flags: PointerFlags) -> bool {
@@ -75,7 +78,9 @@ impl ButtonMotion {
         }
         let h = if flags.hovered { 1.0 } else { 0.0 };
         let p = if flags.pressed { 1.0 } else { 0.0 };
-        (self.hover - h).abs() > f64::EPSILON || (self.press - p).abs() > f64::EPSILON
+        self.spring.animating(self.now)
+            || (self.hover - h).abs() > f64::EPSILON
+            || (self.press - p).abs() > f64::EPSILON
     }
 
     pub(crate) fn hover_alpha(self) -> f64 {
@@ -87,7 +92,11 @@ impl ButtonMotion {
     }
 
     pub(crate) fn scale(self, pressed_scale: f64) -> f64 {
-        1.0 - (1.0 - pressed_scale) * self.press_alpha()
+        self.spring.scale(self.now, pressed_scale)
+    }
+
+    pub(crate) fn offset(self) -> (f64, f64) {
+        self.spring.offset(self.now)
     }
 }
 
@@ -133,6 +142,9 @@ pub struct Pose {
     pub offset: f64,
     pub opacity: f64,
 }
+
+pub(crate) const CONFIRM_OPEN: f64 = 0.28;
+pub(crate) const CONFIRM_CLOSE: f64 = 0.18;
 
 pub struct Confirmation {
     pub options: Options,
@@ -279,6 +291,15 @@ impl Confirmation {
         }
         motion
     }
+    pub fn drag_button(&mut self, point: (f64, f64)) -> bool {
+        let Some(hit) = self.pressed else {
+            return false;
+        };
+        let flags = self.button_flags(hit);
+        let motion = &mut self.motion[hit_index(hit)];
+        motion.advance(flags, 0.0);
+        motion.spring.drag(point)
+    }
     fn step_buttons(&mut self, dt: f64) {
         for hit in [Hit::Cancel, Hit::Confirm, Hit::Link] {
             let flags = self.button_flags(hit);
@@ -289,7 +310,7 @@ impl Confirmation {
         if self.closing() {
             self.elapsed < 0.25 && self.sampled() < 0.16
         } else {
-            self.sampled() < 0.28
+            self.sampled() < CONFIRM_OPEN
         }
     }
     fn buttons_moving(&self) -> bool {
@@ -315,21 +336,24 @@ impl Confirmation {
         }
     }
     pub fn pose(&self) -> Pose {
-        let t = self.sampled();
-        if self.result.is_some() {
-            let ease = |duration| 1.0 - exponential(1.0 - progress(t, duration), 6.0);
-            Pose {
-                scale: 1.0 - 0.08 * ease(0.18),
-                offset: 8.0 * ease(0.18),
-                opacity: 1.0 - ease(0.16),
-            }
-        } else {
-            let remain = 1.0 - exponential(progress(t, 0.28), 6.0);
-            Pose {
-                scale: 1.0 - 0.1 * remain,
-                offset: 12.0 * remain,
-                opacity: exponential(progress(t, 0.22), 6.0),
-            }
+        confirmation_pose(self.sampled(), self.closing())
+    }
+}
+
+pub(crate) fn confirmation_pose(t: f64, closing: bool) -> Pose {
+    if closing {
+        let ease = |duration| 1.0 - exponential(1.0 - progress(t, duration), 6.0);
+        Pose {
+            scale: 1.0 - 0.08 * ease(CONFIRM_CLOSE),
+            offset: 8.0 * ease(CONFIRM_CLOSE),
+            opacity: 1.0 - ease(0.16),
+        }
+    } else {
+        let remain = 1.0 - exponential(progress(t, CONFIRM_OPEN), 6.0);
+        Pose {
+            scale: 1.0 - 0.1 * remain,
+            offset: 12.0 * remain,
+            opacity: exponential(progress(t, 0.22), 6.0),
         }
     }
 }
@@ -486,19 +510,19 @@ fn lerp(a: [u8; 4], b: [u8; 4], weight: u32) -> [u8; 4] {
 pub(crate) fn scale_layer(
     src: &RgbaImage,
     dst: &mut RgbaImage,
-    (scale, offset): (f64, (f64, f64)),
+    ((sx, sy), offset): ((f64, f64), (f64, f64)),
     map: impl Fn([u8; 4]) -> [u8; 4],
 ) {
     let (width, height) = src.dimensions();
     debug_assert_eq!(src.dimensions(), dst.dimensions());
     let columns = (0..width)
-        .map(|x| coord(x, offset.0, width - 1, scale))
+        .map(|x| coord(x, offset.0, width - 1, sx))
         .collect::<Vec<_>>();
     let stride = width as usize;
     let left = pixels(offset.0, 1.0).min(width) as usize;
-    let right = pixels(offset.0 + scale * f64::from(width), 1.0).min(width) as usize;
+    let right = pixels(offset.0 + sx * f64::from(width), 1.0).min(width) as usize;
     let top = pixels(offset.1, 1.0);
-    let bottom = pixels(offset.1 + scale * f64::from(height), 1.0);
+    let bottom = pixels(offset.1 + sy * f64::from(height), 1.0);
     let rows = src.as_raw().as_chunks::<4>().0;
     for (y, row) in (0..height).zip(dst.as_mut().as_chunks_mut::<4>().0.chunks_exact_mut(stride)) {
         if y < top || y >= bottom {
@@ -507,7 +531,7 @@ pub(crate) fn scale_layer(
         }
         row[..left].fill([0; 4]);
         row[right..].fill([0; 4]);
-        let (above, below, t) = coord(y, offset.1, height - 1, scale);
+        let (above, below, t) = coord(y, offset.1, height - 1, sy);
         let a = &rows[above * stride..][..stride];
         let b = &rows[below * stride..][..stride];
         for (p, &(x, right, u)) in row[left..right].iter_mut().zip(&columns[left..right]) {
@@ -664,18 +688,21 @@ mod tests {
         dialog.advance(0.10);
         assert!(!dialog.animating());
         assert!((dialog.button_motion(Hit::Confirm).hover_alpha() - 1.0).abs() < 1e-9);
+        assert!(dialog.button_motion(Hit::Confirm).scale(0.986) > 1.0);
         dialog.pressed = Some(Hit::Confirm);
         assert!(dialog.animating());
         dialog.advance(0.04);
         let scale = dialog.button_motion(Hit::Confirm).scale(0.986);
         assert!(scale < 1.0 && scale > 0.986);
-        dialog.advance(0.05);
+        dialog.advance(0.18);
         assert!((dialog.button_motion(Hit::Confirm).scale(0.986) - 0.986).abs() < 1e-9);
         assert!(!dialog.animating());
         dialog.pressed = None;
         dialog.hover = None;
         assert!(dialog.animating());
-        dialog.advance(0.25);
+        dialog.advance(0.10);
+        assert!(dialog.button_motion(Hit::Confirm).scale(0.986) > 1.0);
+        dialog.advance(0.18);
         assert!(!dialog.animating());
         assert_eq!(dialog.period(), std::time::Duration::ZERO);
     }

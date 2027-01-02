@@ -81,6 +81,60 @@ mod tests {
     use crate::settings_editor::Choice;
 
     #[test]
+    fn text_menu_wraps_enabled_actions_and_recedes_on_dismissal() {
+        let items = std::array::from_fn(|i| (i, String::new(), matches!(i, 1 | 5)));
+        let mut menu = TextMenu::new((860., 695.), items, true);
+        let [x, y, w, h] = menu.motion.frame().unwrap().rect;
+        assert!(x + w <= super::super::SettingsView::WIDTH);
+        assert!(y + h <= super::super::SettingsView::HEIGHT);
+        assert_eq!(menu.hit((x + INSET, y + INSET)), None);
+        menu.step(true);
+        assert_eq!(menu.command(), Some(5));
+        menu.step(false);
+        assert_eq!(menu.command(), Some(1));
+        menu.close(false);
+        assert!(menu.closing);
+        assert!(!menu.advance(0., true));
+    }
+
+    #[test]
+    fn liquid_dropdown_reverses_before_landing_and_finishes_on_the_control() -> Result<()> {
+        let state = Dropdown::new(Choice::Language, 3, Some(0));
+        let anchor = [300., 120., 180., 32.];
+        let mut surface = Surface::new(anchor, state, 1., false)?;
+        surface.set_glass(anchor, true, false);
+        assert_eq!(surface.visible_bounds(), anchor);
+        surface.advance(0.016, false);
+        let partial = surface.visible_bounds();
+        assert!(partial[3] > anchor[3] && partial[3] < surface.bounds[3]);
+        surface.begin_close(false);
+        assert_eq!(surface.visible_bounds(), partial);
+        surface.advance(0., true);
+        assert!(surface.close_finished());
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_partial_glass_frames_sample_the_original_page() -> Result<()> {
+        let state = Dropdown::new(Choice::Language, 1, Some(0));
+        let anchor = [40., 12., 180., 44.];
+        let mut surface = Surface::new(anchor, state, 1., false)?;
+        surface.set_glass(anchor, true, true);
+        surface.image.as_mut().fill(0);
+        surface.image.put_pixel(90, 20, Rgba([255; 4]));
+        let mut page = RgbaImage::from_pixel(260, 170, Rgba([60, 90, 140, 255]));
+        surface.composite_glass(&mut page, anchor, true)?;
+        assert_eq!(page.get_pixel(130, 76).0, [255; 4]);
+        let first = page.clone();
+        surface.composite_glass(&mut page, anchor, false)?;
+        assert_eq!(page, first);
+        surface.set_glass(anchor, false, false);
+        assert!(surface.backdrop.is_none());
+        assert_eq!(surface.image.get_pixel(90, 20).0, [36, 36, 36, 255]);
+        Ok(())
+    }
+
+    #[test]
     fn changing_direction_keeps_both_velocities_and_fixed_hit_boxes() -> Result<()> {
         let mut popup = Dropdown::new(Choice::Language, 17, Some(0));
         let mut surface = Surface::new([254.0, 210.0, 551.2, 44.0], popup, 1.25, false)?;
@@ -293,12 +347,164 @@ mod tests {
     }
 }
 
+pub(crate) struct TextMenu {
+    items: [(usize, String, bool); 8],
+    motion: crate::menu_motion::LiquidMorph,
+    height: f64,
+    focus: Option<usize>,
+    pub(crate) pressed: Option<usize>,
+    pub(crate) closing: bool,
+    pub(super) moving: bool,
+}
+
+impl TextMenu {
+    pub(super) fn new(
+        (x, y): (f64, f64),
+        items: [(usize, String, bool); 8],
+        reduced: bool,
+    ) -> Self {
+        let width = super::SettingsView::PANEL_WIDTH * 0.5;
+        let height = 2. * INSET
+            + items
+                .iter()
+                .map(|(id, _, _)| Self::row_height(*id))
+                .sum::<f64>();
+        let left = x.clamp(INSET, super::SettingsView::WIDTH - width - INSET);
+        let top = y.clamp(INSET, super::SettingsView::HEIGHT - height - INSET);
+        let mut motion = crate::menu_motion::LiquidMorph::new(
+            [x, y, ROW_HEIGHT, ROW_HEIGHT],
+            [left, top, width, height],
+            None,
+        );
+        let moving = motion.advance(0., reduced);
+        Self {
+            items,
+            motion,
+            height,
+            focus: None,
+            pressed: None,
+            closing: false,
+            moving,
+        }
+    }
+
+    fn row_height(id: usize) -> f64 {
+        if id == 0 { 2. * INSET } else { Dropdown::ROW }
+    }
+
+    pub(super) fn advance(&mut self, seconds: f64, reduced: bool) -> bool {
+        self.moving = self.motion.advance(seconds, reduced);
+        self.motion.frame().is_some()
+    }
+
+    pub(crate) fn close(&mut self, reduced: bool) {
+        self.closing = true;
+        self.motion.close();
+        self.advance(0., reduced);
+    }
+
+    pub(crate) fn contains(&self, point: (f64, f64)) -> bool {
+        self.motion
+            .frame()
+            .is_some_and(|frame| contains(frame.rect, point))
+    }
+
+    pub(crate) fn hit(&self, point: (f64, f64)) -> Option<usize> {
+        let rect = self.motion.frame()?.rect;
+        if !contains(rect, point) {
+            return None;
+        }
+        let mut top = rect[1] + INSET;
+        for (i, (id, _, enabled)) in self.items.iter().enumerate() {
+            let bottom = top + Self::row_height(*id);
+            if *enabled && (top..bottom).contains(&point.1) {
+                return Some(i);
+            }
+            top = bottom;
+        }
+        None
+    }
+
+    pub(crate) fn hover(&mut self, point: (f64, f64)) -> bool {
+        let hit = self.hit(point);
+        let changed = self.focus != hit;
+        self.focus = hit;
+        changed
+    }
+
+    pub(crate) fn step(&mut self, back: bool) {
+        let count = self.items.len();
+        let mut i = self.focus.unwrap_or(if back { 0 } else { count - 1 });
+        for _ in 0..count {
+            i = (i + if back { count - 1 } else { 1 }) % count;
+            if self.items[i].2 {
+                self.focus = Some(i);
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn command(&self) -> Option<i32> {
+        let (id, _, enabled) = self.items.get(self.focus?)?;
+        if *enabled {
+            i32::try_from(*id).ok()
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn draw(&self, mut canvas: Canvas<'_>, accent: Color) -> Result<()> {
+        let Some(frame) = self.motion.frame() else {
+            return Ok(());
+        };
+        let [left, top, width, height] = frame.rect;
+        crate::glass::inline_frame(&mut canvas.target, frame)?;
+        canvas.target.clip = crate::tray_view::clip_subrect(&canvas.target, frame.rect);
+        let opacity = ((height - ROW_HEIGHT) / (self.height - ROW_HEIGHT)).clamp(0., 1.);
+        let mut y = top + INSET;
+        for (i, (id, label, enabled)) in self.items.iter().enumerate() {
+            let center = y + Self::row_height(*id) * 0.5;
+            canvas.target.opacity = if *enabled { opacity } else { opacity * 0.45 };
+            if *id == 0 {
+                canvas.neutral_fill(
+                    [left + INSET, center, width - INSET * 2., 1.],
+                    0.,
+                    (66, true),
+                );
+            } else {
+                if self.focus == Some(i) {
+                    let tint = crate::canvas::tint(BACKGROUND, accent, 30. / 255.);
+                    canvas.control_fill(
+                        [
+                            left + INSET,
+                            center - ROW_HEIGHT * 0.5,
+                            width - 2. * INSET,
+                            ROW_HEIGHT,
+                        ],
+                        12.,
+                        (tint, true),
+                    );
+                }
+                canvas.menu_text(
+                    label,
+                    (left + 19., center, (width - 36.).max(0.)),
+                    (12., TEXT),
+                )?;
+            }
+            y += Self::row_height(*id);
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Surface {
     pub(super) image: RgbaImage,
     pub(super) bounds: Rect,
     pub(super) clip: Clip,
     pub(super) scale: f64,
     entrance: MenuSurfaceMotionState,
+    glass: Option<crate::menu_motion::LiquidMorph>,
+    backdrop: Option<(Clip, RgbaImage)>,
     opening: bool,
     pill: NavPillSpringState,
     visual: NavPillVisual,
@@ -348,6 +554,8 @@ impl Surface {
                 bottom: top + rows,
             },
             scale,
+            glass: None,
+            backdrop: None,
             entrance: MenuSurfaceMotionState {
                 scale_x,
                 scale_y,
@@ -395,7 +603,44 @@ impl Surface {
         }
     }
 
+    pub(super) fn set_glass(&mut self, anchor: Rect, enabled: bool, reduced: bool) {
+        if !enabled {
+            if self.glass.take().is_some() {
+                self.backdrop = None;
+                self.image = frame(
+                    (self.bounds[2], self.bounds[3]),
+                    self.image.dimensions(),
+                    self.scale,
+                );
+            }
+            return;
+        }
+        if let Some(motion) = &mut self.glass {
+            motion.retarget(anchor, self.bounds);
+            self.opening = motion.advance(0., reduced);
+        } else {
+            let mut motion = crate::menu_motion::LiquidMorph::new(anchor, self.bounds, None);
+            self.opening = motion.advance(0., reduced || !self.opening);
+            self.entrance.scale_x = 1.;
+            self.entrance.scale_y = 1.;
+            self.entrance.opacity = 1.;
+            self.glass = Some(motion);
+        }
+    }
+
+    pub(super) fn visible_bounds(&self) -> Rect {
+        self.glass
+            .as_ref()
+            .and_then(crate::menu_motion::LiquidMorph::frame)
+            .map_or(self.bounds, |frame| frame.rect)
+    }
+
     pub(super) fn begin_close(&mut self, reduced: bool) {
+        if let Some(motion) = &mut self.glass {
+            motion.close();
+            motion.advance(0., reduced);
+        }
+        self.backdrop = None;
         self.close_elapsed = Some(if reduced { CLOSE_DURATION } else { 0.0 });
     }
 
@@ -405,6 +650,9 @@ impl Surface {
     }
 
     pub(super) fn close_finished(&self) -> bool {
+        if let Some(motion) = &self.glass {
+            return motion.frame().is_none();
+        }
         self.close_elapsed.is_some_and(|e| e >= CLOSE_DURATION)
     }
 
@@ -461,6 +709,7 @@ impl Surface {
         // The spring and selection offsets are in DIPs. Only the backing pixels change.
         let next = Self::new(anchor, state, scale, !self.opening)?;
         self.image = next.image;
+        self.backdrop = None;
         self.bounds = next.bounds;
         self.clip = next.clip;
         self.scale = scale;
@@ -482,12 +731,25 @@ impl Surface {
             self.target = y;
             self.selecting = true;
         }
-        if reduced || snap {
+        if snap && !reduced && self.glass.is_some() {
+            self.pill.top = y;
+            self.pill.bottom = y + ROW_HEIGHT;
+            self.pill.top_velocity = 0.;
+            self.pill.bottom_velocity = 0.;
+            self.visual.translate_y = y;
+            self.selecting = false;
+        } else if reduced || snap {
             self.advance(0.0, true);
         }
     }
 
     pub(super) fn advance(&mut self, elapsed_seconds: f64, reduced_motion: bool) {
+        if let Some(motion) = &mut self.glass {
+            self.opening = motion.advance(elapsed_seconds, reduced_motion);
+            if self.close_elapsed.is_some() {
+                return;
+            }
+        }
         if let Some(elapsed) = &mut self.close_elapsed {
             *elapsed = if reduced_motion {
                 CLOSE_DURATION
@@ -496,7 +758,7 @@ impl Surface {
             };
             return;
         }
-        if self.opening {
+        if self.opening && self.glass.is_none() {
             self.opening = !step_menu_surface(&mut self.entrance, elapsed_seconds, reduced_motion);
         }
         if self.selecting {
@@ -572,11 +834,13 @@ impl Surface {
     }
 
     pub(super) fn row_at(&self, point: (f64, f64), popup: Dropdown) -> Option<usize> {
-        let [x, y, _, _] = self.bounds;
-        if !contains(
-            [x + 1.0, y + INSET, self.row_width(popup), popup.viewport()],
-            point,
-        ) {
+        let [x, y, _, _] = self.visible_bounds();
+        if !contains(self.visible_bounds(), point)
+            || !contains(
+                [x + 1.0, y + INSET, self.row_width(popup), popup.viewport()],
+                point,
+            )
+        {
             return None;
         }
         let offset = point.1 - y - INSET + self.effective_offset(popup);
@@ -604,7 +868,7 @@ impl Surface {
 
     pub(super) fn hit(&self, p: (f64, f64), popup: Dropdown) -> Option<(Rect, Action)> {
         let index = self.row_at(p, popup)?;
-        let [x, y, _, _] = self.bounds;
+        let [x, y, _, _] = self.visible_bounds();
         let top = self.option_top(index) - self.effective_offset(popup);
         let clipped_top = top.max(0.0);
         let height = (top + Dropdown::ROW).min(popup.viewport()) - clipped_top;
@@ -634,14 +898,18 @@ impl Surface {
         let Some([x, y, w, h]) = self.thumb(popup) else {
             return false;
         };
-        let local = (point.0 - self.bounds[0], point.1 - self.bounds[1]);
-        contains([x - 1.0, y, w + 2.0, h], local)
+        let bounds = self.visible_bounds();
+        let local = (point.0 - bounds[0], point.1 - bounds[1]);
+        contains(bounds, point) && contains([x - 1.0, y, w + 2.0, h], local)
     }
 
     pub(super) fn scrollbar(&self, point: (f64, f64), popup: Dropdown) -> Option<(f64, f64)> {
         let [x, y, w, h] = self.thumb(popup)?;
-        let local = (point.0 - self.bounds[0], point.1 - self.bounds[1]);
-        if !contains([x - 1.0, INSET, w + 2.0, popup.viewport()], local) {
+        let [left, top, _, _] = self.visible_bounds();
+        let local = (point.0 - left, point.1 - top);
+        if !contains(self.visible_bounds(), point)
+            || !contains([x - 1.0, INSET, w + 2.0, popup.viewport()], local)
+        {
             return None;
         }
         let ratio = self.effective_max_scroll(popup) / (popup.viewport() - 16.0 - h).max(1.0);
@@ -653,6 +921,88 @@ impl Surface {
             0.0
         };
         Some((ratio, page))
+    }
+
+    pub(super) fn composite_glass(
+        &mut self,
+        image: &mut RgbaImage,
+        anchor: Rect,
+        full: bool,
+    ) -> Result<Option<Clip>> {
+        let Some(frame) = self
+            .glass
+            .as_ref()
+            .and_then(crate::menu_motion::LiquidMorph::frame)
+        else {
+            return Ok(None);
+        };
+        let px = |v: f64| crate::canvas::pixel_bound((v * self.scale).ceil());
+        let clip = Clip {
+            top: self.clip.top.min(px(anchor[1]).saturating_sub(1)),
+            bottom: self
+                .clip
+                .bottom
+                .max(px(anchor[1] + anchor[3]))
+                .min(image.height()),
+            left: self.clip.left.min(px(anchor[0]).saturating_sub(1)),
+            right: self
+                .clip
+                .right
+                .max(px(anchor[0] + anchor[2]))
+                .min(image.width()),
+        };
+        if !full && let Some((old, base)) = &self.backdrop {
+            image::imageops::replace(image, base, i64::from(old.left), i64::from(old.top));
+        } else if self.close_elapsed.is_none() {
+            let base = image::imageops::crop_imm(
+                image,
+                clip.left,
+                clip.top,
+                clip.right.saturating_sub(clip.left),
+                clip.bottom.saturating_sub(clip.top),
+            );
+            self.backdrop = Some((clip, base.to_image()));
+        }
+        let mut target = Target {
+            image,
+            scale: self.scale,
+            origin: (0., 0.),
+            opacity: 1.,
+            clip,
+        };
+        crate::glass::inline_frame(&mut target, frame)?;
+        let [left, top, width, height] = frame.rect;
+        let travel = (self.bounds[1] - anchor[1]).abs();
+        let alpha = if travel > f64::EPSILON {
+            ((top - anchor[1]).abs() / travel).min(1.)
+        } else {
+            1.
+        };
+        let ox = px(left);
+        let oy = px(top);
+        let shape = crate::motion::Frame {
+            width,
+            height,
+            radius: frame.radius,
+            ..Default::default()
+        };
+        for (x, y, src) in self.image.enumerate_pixels() {
+            if src.0 == [0; 4] || !clip.contains(ox + x, oy + y) {
+                continue;
+            }
+            let point = (
+                (f64::from(x) + 0.5) / self.scale - width * 0.5,
+                (f64::from(y) + 0.5) / self.scale,
+            );
+            if crate::glass::inside(&shape, 1., frame.exponent, point) > 0. {
+                let dest = target.image.get_pixel_mut(ox + x, oy + y);
+                let keep = 1. - alpha * f64::from(src[3]) / 255.;
+                for (out, ink) in dest.0.iter_mut().zip(src.0) {
+                    *out = byte(f64::from(ink) * alpha + f64::from(*out) * keep);
+                }
+            }
+        }
+        Ok(Some(clip))
     }
 
     pub(super) fn composite_faded(&self, image: &mut RgbaImage, alpha: f64) {
@@ -734,6 +1084,13 @@ impl Surface {
         let scroll_offset = self.effective_offset(popup);
         let scale = self.scale;
         let clip = self.content_clip();
+        let _overlay = self
+            .glass
+            .is_some()
+            .then(crate::canvas::GlassOverlay::begin);
+        if self.glass.is_some() {
+            self.image.as_mut().fill(0);
+        }
         let mut canvas = Canvas {
             font,
             target: Target {
@@ -744,7 +1101,9 @@ impl Surface {
                 opacity: 1.0,
             },
         };
-        canvas.fill([0.0, 0.0, w, self.bounds[3]], 0.0, BACKGROUND);
+        if self.glass.is_none() {
+            canvas.fill([0.0, 0.0, w, self.bounds[3]], 0.0, BACKGROUND);
+        }
         let horizontal = |v: f64| w * 0.5 + (v - w * 0.5) * zoom_x;
         let vertical = |v: f64| INSET + (v - scroll_offset) * zoom_y;
         canvas.target.opacity = opacity;
@@ -752,7 +1111,7 @@ impl Surface {
             let width = (row_width - 8.0) * sx;
             let x = 1.0 + (row_width - width) * 0.5;
             let tint = crate::canvas::tint(BACKGROUND, accent, 30.0 / 255.0);
-            canvas.fill(
+            canvas.control_fill(
                 [
                     horizontal(x),
                     vertical(pill_y),
@@ -760,7 +1119,7 @@ impl Surface {
                     ROW_HEIGHT * sy * zoom_y,
                 ],
                 12.0,
-                tint,
+                (tint, self.glass.is_some()),
             );
         }
         if self.rows.is_empty() {

@@ -5,6 +5,7 @@ use super::{
 use std::cell::Cell;
 use std::io;
 use std::ptr::null_mut;
+use vnotch_rust::sys::m12::gpu_glass::CompositionPresenter;
 use windows::Foundation::TypedEventHandler;
 use windows::UI::ViewManagement::UISettings;
 use windows_sys::Win32::Foundation::{HWND, POINT, SIZE};
@@ -86,8 +87,24 @@ fn notch_dpi(dpi: u32, factor: f64, (width, height): (f64, f64)) -> u32 {
     round_to_i32_ties_even(fitted).unsigned_abs()
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct GlassHitMask {
+    center: [f32; 2],
+    half: [f32; 2],
+    radii: [f32; 2],
+    power: f32,
+}
+
+struct WindowGlass {
+    presenter: CompositionPresenter,
+    mask: GlassHitMask,
+    position: (i32, i32),
+    opacity: u8,
+}
+
 pub(super) struct Surface<R = Renderer> {
     pub(super) renderer: R,
+    composition: Option<Box<WindowGlass>>,
     dc: HDC,
     bitmap: HBITMAP,
     previous: HBITMAP,
@@ -114,11 +131,23 @@ fn top_down_dib_info(width: i32, height: i32) -> Result<BITMAPINFO> {
     })
 }
 
+impl Surface<()> {
+    pub(super) fn grow_menu(&mut self, mut size: SIZE, dpi: u32) -> Result<()> {
+        size.cx = size.cx.max(self.size.cx);
+        size.cy = size.cy.max(self.size.cy);
+        let mut next = Self::allocate_surface((), size, dpi)?;
+        next.composition = self.composition.take();
+        *self = next;
+        Ok(())
+    }
+}
+
 impl<R> Surface<R> {
     pub(super) fn allocate_surface(renderer: R, size: SIZE, dpi: u32) -> Result<Self> {
         let info = top_down_dib_info(size.cx, size.cy)?;
         let mut surface = Self {
             renderer,
+            composition: None,
             dc: null_mut(),
             bitmap: null_mut(),
             previous: null_mut(),
@@ -260,6 +289,95 @@ impl<R> Surface<R> {
         Ok(())
     }
 
+    fn write_glass_mask(&self, mask: GlassHitMask) -> Result<()> {
+        let [cx, cy] = mask.center.map(f64::from);
+        let [bx, by] = mask.half.map(f64::from);
+        let power = f64::from(mask.power).max(1.);
+        self.write_pixels("Glass hit mask size overflow", |pixels, stride| {
+            pixels.fill([0; 4]);
+            for (y, row) in (0_u32..).zip(pixels.chunks_exact_mut(stride)) {
+                let py = f64::from(y) + 0.5 - cy;
+                if py.abs() >= by {
+                    continue;
+                }
+                let radius = f64::from(mask.radii[usize::from(py >= 0.)]);
+                let dy = (py.abs() - by + radius).max(0.);
+                let inset = if dy > 0. && radius > 0. {
+                    radius * (1. - (1. - (dy / radius).powf(power)).max(0.).powf(1. / power))
+                } else {
+                    0.
+                };
+                let left = crate::canvas::pixel_bound((cx - bx + inset).round()) as usize;
+                let right = crate::canvas::pixel_bound((cx + bx - inset).round()) as usize;
+                row[left.min(stride)..right.min(stride)].fill([0, 0, 0, 1]);
+            }
+        })
+    }
+
+    pub(super) fn reset_composition(&mut self) {
+        if let Some(mut state) = self.composition.take() {
+            if let Err(error) = state.presenter.detach() {
+                crate::media::report(format_args!("Detach glass surface: {error}"));
+            }
+            self.resized.set(true);
+            self.written_bottom.set(self.size.cy.cast_unsigned());
+        }
+    }
+
+    pub(super) fn present_glass<'a>(
+        &'a mut self,
+        (hwnd, position, opacity): (HWND, POINT, u8),
+        glass: &crate::glass::ComposedGlass,
+        controls: impl FnOnce(&'a R) -> Option<(&'a image::RgbaImage, u32)>,
+    ) -> Result<()> {
+        let layout = &glass.layout;
+        let mask = GlassHitMask {
+            center: layout.center,
+            half: layout.half_size,
+            radii: layout.radii,
+            power: layout.power,
+        };
+        let point = (position.x, position.y);
+        let size = (self.size.cx.cast_unsigned(), glass.rows.min(self.size.cy.cast_unsigned()));
+        if self.composition.as_ref().is_some_and(|c| !c.presenter.accepts(&glass.frame)) {
+            self.reset_composition();
+        }
+        let fresh = self.composition.is_none() || self.resized.get();
+        if self.composition.is_none() {
+            self.composition = Some(Box::new(WindowGlass {
+                presenter: CompositionPresenter::new(hwnd as isize, &glass.frame)?,
+                mask,
+                position: point,
+                opacity,
+            }));
+        }
+        let state = self.composition.as_mut().ok_or("missing glass presenter")?;
+        let image = controls(&self.renderer);
+        if image.is_some_and(|(image, _)| image.width() != size.0 || image.height() < size.1) {
+            return Err("Glass overlay size mismatch".into());
+        }
+        let overlay = image.map(|(image, rows)| {
+            (image.as_raw().as_slice(), if fresh { size.1 } else { rows })
+        });
+        state.presenter.present((&glass.frame, layout), size, overlay)?;
+        let write_mask = fresh || state.mask != mask;
+        let update = write_mask || state.position != point || state.opacity != opacity;
+        state.mask = mask;
+        state.position = point;
+        state.opacity = opacity;
+        if write_mask {
+            self.write_glass_mask(mask)?;
+        }
+        if update {
+            self.show_at(hwnd, position, opacity)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn has_composition(&self) -> bool {
+        self.composition.is_some()
+    }
+
     pub(super) fn show_at(&self, hwnd: HWND, position: POINT, opacity: u8) -> Result<()> {
         self.show_frame_at(hwnd, (position, self.size), opacity)
     }
@@ -396,6 +514,10 @@ impl Surface {
         startup: bool,
     ) -> Result<()> {
         self.sync_dib_tier((frame, view), startup)?;
+        if self.renderer.has_composed_glass() {
+            return Ok(());
+        }
+        self.reset_composition();
         let image = &self.renderer.surface;
         if i32::try_from(image.width())? != self.size.cx
             || i32::try_from(image.height())? < self.size.cy
@@ -422,6 +544,36 @@ mod tests {
     use super::super::{DestroyWindow, Layout, power_win32};
     use super::*;
     use windows_sys::core::w;
+
+    #[test]
+    fn submenu_buffer_keeps_both_axes_when_switching_pages() -> Result<()> {
+        let mut surface = Surface::allocate_surface((), SIZE { cx: 120, cy: 80 }, 96)?;
+        surface.grow_menu(SIZE { cx: 80, cy: 140 }, 96)?;
+        assert_eq!((surface.size.cx, surface.size.cy), (120, 140));
+        Ok(())
+    }
+
+    #[test]
+    fn glass_hit_mask_tracks_resize_and_rounded_top_without_blocking_exterior() -> Result<()> {
+        let surface = Surface::allocate_surface((), SIZE { cx: 112, cy: 88 }, 192)?;
+        let mut mask = GlassHitMask {
+            center: [56., 40.], half: [48., 32.], radii: [24., 24.], power: 3.,
+        };
+        surface.write_glass_mask(mask)?;
+        let sample = |x: usize, y: usize| surface.write_pixels("test mask", |pixels, stride| {
+            pixels[y * stride + x][3]
+        });
+        assert_eq!(sample(8, 8)?, 0);
+        assert_eq!(sample(56, 8)?, 1);
+        assert_eq!(sample(98, 40)?, 1);
+        assert_eq!(sample(56, 78)?, 0);
+        mask.half[0] = 32.;
+        mask.radii[0] = 0.;
+        surface.write_glass_mask(mask)?;
+        assert_eq!(sample(24, 8)?, 1);
+        assert_eq!(sample(98, 40)?, 0);
+        Ok(())
+    }
 
     #[test]
     fn text_scale_compounds_with_monitor_dpi_and_fits_the_work_area() {

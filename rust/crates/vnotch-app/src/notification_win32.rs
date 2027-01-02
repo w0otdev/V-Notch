@@ -437,6 +437,7 @@ pub(super) struct Session {
     last_ms: i64,
     active: Option<Active>,
     reminder: Option<usize>,
+    pub(super) deferred: Option<Message>,
     pub(super) locked: bool,
     focused: bool,
 }
@@ -838,12 +839,31 @@ impl Preview {
         Ok(false)
     }
 
+    pub(super) fn present_deferred_notification(&mut self, now: f64) -> Result<bool> {
+        if self.notifications.deferred.is_none()
+            || !quota_slot_available(&self.view)
+            || self.visibility.hidden()
+            || self.panels.notch.in_spotlight()
+            || self.notifications.locked
+        {
+            return Ok(false);
+        }
+        let Some(item) = self.notifications.deferred.take() else {
+            return Ok(false);
+        };
+        self.present_notification(&item, now, super::desktop_layer::millis_i64(now))
+    }
+
     pub(super) fn present_notification(
         &mut self,
         item: &Message,
         now: f64,
         ms: i64,
     ) -> Result<bool> {
+        if self.notifications.reminder.is_some() && self.view.notification.is_some() {
+            self.notifications.deferred = Some(item.clone());
+            return Ok(false);
+        }
         let area = self
             .placement
             .notification_area(self.surface.scale, self.view.island);
@@ -854,6 +874,7 @@ impl Preview {
         {
             Ok(true) => {
                 release_capture(self.hwnd);
+                self.notifications.deferred = None;
                 self.notifications.bind(item, self.hwnd as isize);
                 self.banner_session().prepare_banner_input(now);
                 self.check_visibility(ms)?;

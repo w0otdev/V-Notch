@@ -51,6 +51,7 @@ mod tests {
             handoff: None,
             outgoing: None,
             morph: StatusMenuMorph::default(),
+            glass: Default::default(),
             closing: None,
             last_bounds: None,
             last: 0.0,
@@ -190,8 +191,14 @@ impl Session {
         let dirty = popup.flag(BT_DIRTY) || popup.view.moving();
         popup.set_flag(BT_DIRTY, dirty);
         popup.view.advance(dt, reduced);
-        popup.view.set_morphing(popup.morph.moving());
+        popup
+            .view
+            .set_morphing(popup.glass.enabled() || popup.morph.moving());
         if popup.flag(BT_DIRTY) {
+            let _overlay = popup
+                .glass
+                .enabled()
+                .then(crate::canvas::GlassOverlay::begin);
             popup.view.draw(&popup.menu, locale, accent)?;
         }
         let anchor = if popup.menu.wireless { 71.0 } else { 123.0 };
@@ -257,7 +264,11 @@ impl Session {
     }
     pub(super) fn moving(&self) -> bool {
         self.popup.as_ref().is_some_and(|p| {
-            p.closing.is_some() || !p.flag(BT_SETTLED) || p.morph.moving() || p.scroll_moving()
+            p.closing.is_some()
+                || !p.flag(BT_SETTLED)
+                || p.morph.moving()
+                || p.glass.moving()
+                || p.scroll_moving()
         })
     }
     pub(super) fn open(&self) -> bool {
@@ -337,6 +348,7 @@ struct Popup {
     handoff: Option<StatusMenuHandoff>,
     outgoing: Option<panel::OutgoingWindow>,
     morph: StatusMenuMorph,
+    glass: super::glass_win32::MenuGlass,
     closing: Option<panel::CloseFade>,
     last_bounds: Option<RECT>,
     last: f64,
@@ -380,6 +392,23 @@ impl Popup {
             (pose.scale_x * scale, pose.scale_y * scale),
             size,
         );
+        if self.glass.enabled() {
+            let first = self.surface.is_none();
+            let redraw = self.flag(BT_DIRTY);
+            let shown = self.glass.present(
+                (self.hwnd, &mut self.surface),
+                (&self.view.image, redraw),
+                (bounds, (LEFT, TOP)),
+            )?;
+            self.set_flag(BT_DIRTY, false);
+            self.last_bounds = Some(shown);
+            *current = Some(shown);
+            if first {
+                panel::show(self.hwnd);
+                self.outgoing = None;
+            }
+            return Ok(());
+        }
         if !changed && current.is_some_and(|b| b.left == bounds.left && b.top == bounds.top) {
             return Ok(());
         }
@@ -456,6 +485,7 @@ impl Popup {
             handoff,
             outgoing,
             morph: StatusMenuMorph::default(),
+            glass: Default::default(),
             closing: None,
             last_bounds: None,
             last,
@@ -494,7 +524,8 @@ impl Popup {
     fn capture_handoff(&self, scale: f64) -> Option<StatusMenuHandoff> {
         let bounds = self.closing.is_none().then_some(self.last_bounds?)?;
         Some(panel::capture_handoff(
-            self.morph.presented(&self.view.image),
+            self.glass
+                .handoff_controls(self.morph.presented(&self.view.image)),
             (bounds, scale),
             self.pose,
             self.morph.velocity(),
@@ -659,6 +690,7 @@ impl Popup {
             WM_LBUTTONDOWN => {
                 self.pressed = hit.filter(|a| !matches!(a, Action::Device(_)));
                 self.view.set_pressed(self.pressed, self.menu.wireless);
+                self.view.drag_button(point);
             }
             WM_LBUTTONUP => {
                 self.view.set_pressed(None, self.menu.wireless);
@@ -667,6 +699,9 @@ impl Popup {
             WM_MOUSEMOVE if self.pressed.is_some() => {
                 self.view
                     .set_pressed(self.pressed.filter(|a| Some(*a) == hit), self.menu.wireless);
+                if self.view.drag_button(point) {
+                    self.set_flag(BT_DIRTY, true);
+                }
             }
             _ => {}
         }
@@ -744,7 +779,7 @@ fn bluetooth_pos(
 impl Session {
     fn present_menu(
         &mut self,
-        panel::MenuFrame {
+        context @ panel::MenuFrame {
             frame,
             offset,
             now,
@@ -753,10 +788,23 @@ impl Session {
             scale,
             settings,
             locale,
+            live,
         }: panel::MenuFrame<'_>,
         bounds: &mut Option<RECT>,
     ) -> Result<()> {
         let work = panel::work_area(center)?;
+        if let Some(popup) = &mut self.popup
+            && popup.glass.sync(
+                (popup.hwnd, scale, now),
+                (settings, reduced, live),
+                context.button(panel::StatusMenu::Bluetooth),
+                &mut popup.handoff,
+            )?
+        {
+            popup.morph = StatusMenuMorph::default();
+            popup.pose = panel::initial_motion(true);
+            popup.set_flag(BT_DIRTY, true);
+        }
         let Some((dt, anchor, scroll_done)) =
             self.step_view((now, reduced), locale, &settings.accent_color)?
         else {
@@ -821,11 +869,18 @@ impl StatusMenus<'_> {
             return Ok(());
         };
         if let Some(fade) = popup.closing {
-            if fade.paint(
-                (&mut popup.pose, popup.last_bounds),
-                (popup.hwnd, &mut popup.surface),
-                ((&popup.morph, &popup.view.image), (now, self.surface.scale)),
-            )? {
+            let done = if popup.glass.enabled() {
+                popup
+                    .glass
+                    .close((popup.hwnd, &mut popup.surface), &popup.view.image, now)?
+            } else {
+                fade.paint(
+                    (&mut popup.pose, popup.last_bounds),
+                    (popup.hwnd, &mut popup.surface),
+                    ((&popup.morph, &popup.view.image), (now, self.surface.scale)),
+                )?
+            };
+            if done {
                 panel::StatusMenu::Bluetooth.close(self);
             }
             return Ok(());

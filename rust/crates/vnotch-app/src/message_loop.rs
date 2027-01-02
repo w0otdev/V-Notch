@@ -12,6 +12,7 @@ fn on_page_changed(
 ) -> Result<()> {
     WINDOW_INPUT.with(|input| input.composing.set(false));
     preview.panels.tooltip.hide();
+    super::chrome_win32::release_feedback(preview, None, now);
     preview.page_input.cancel_press(preview.hwnd);
     preview.hover.cancel();
     preview.thumb_hover.cancel(&mut preview.view, now);
@@ -96,7 +97,10 @@ fn next_message(preview: &mut Preview, msg: &mut MSG) -> Result<bool> {
         .panels
         .spotlight
         .as_ref()
-        .and_then(super::spotlight::Spotlight::frame_deadline);
+        .and_then(super::spotlight::Spotlight::frame_deadline)
+        .into_iter()
+        .chain(preview.status.network.frame_deadline())
+        .min_by_key(|&(_, due)| due);
     preview.clock.next_with_popup(preview.hwnd, msg, popup)
 }
 

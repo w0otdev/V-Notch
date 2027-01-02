@@ -50,14 +50,22 @@ impl Surface<View> {
 
     pub(super) fn present_spotlight(
         &mut self,
-        (hwnd, mut position): (HWND, POINT),
+        (hwnd, position): (HWND, POINT),
         (model, pose): (&Model, Pose),
-        (now, shake_at): (f64, f64),
+        now: f64,
     ) -> Result<()> {
-        position.x +=
-            round_to_i32_ties_even(((pose.x + motion::shake(now - shake_at)) * self.scale).round());
-        position.y += round_to_i32_ties_even((pose.y * self.scale).round());
         self.renderer.draw(model, pose, now)?;
+        if let Some(glass) = self.renderer.composition(model, pose) {
+            match self.present_glass((hwnd, position, 255), &glass, |v| Some((&v.image, v.damage_bottom))) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    crate::media::report(format_args!("Present Spotlight glass: {error}"));
+                    self.renderer.materialize_glass()?;
+                    self.renderer.draw(model, pose, now)?;
+                }
+            }
+        }
+        self.reset_composition();
         self.upload(|v| {
             (
                 &v.image,
@@ -85,6 +93,15 @@ impl SpotlightFrame {
             motion: Motion::default(),
             shake: -1000.,
             expires: 0.,
+        }
+    }
+
+    pub(super) fn position(&self, pose: Pose, now: f64) -> POINT {
+        let scale = f64::from(self.dpi) / 96.;
+        let x = pose.x + motion::shake(now - self.shake);
+        POINT {
+            x: self.origin.x + round_to_i32_ties_even((x * scale).round()),
+            y: self.origin.y + round_to_i32_ties_even((pose.y * scale).round()),
         }
     }
 

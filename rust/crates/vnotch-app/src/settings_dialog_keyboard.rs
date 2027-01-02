@@ -167,6 +167,10 @@ impl FocusControls<'_> {
                     |a| matches!(a, Action::Swatch(r, i) if r == row && i == next),
                 )
             }
+            Some(Action::Select(kind, index)) if self.editor.input.dropdown.is_none() => {
+                let next = if forward { index.saturating_add(1) } else { index.saturating_sub(1) };
+                renderer.focus_matching(self.editor, |a| matches!(a, Action::Select(k,i) if k==kind && i==next))
+            }
             Some(Action::Choose(field, value)) => renderer.focus_matching(
                 self.editor,
                 |a| matches!(a, Action::Choose(f, v) if std::ptr::fn_addr_eq(f, field) && value != v),
@@ -192,7 +196,8 @@ impl FocusControls<'_> {
         let Some(target) = self.next_group_target(rect, forward)? else {
             return Ok(None);
         };
-        let Some(action @ (Action::Swatch(..) | Action::Choose(..))) = self.view.focus_hit(target)
+        let Some(action @ (Action::Swatch(..) | Action::Choose(..) | Action::Select(..))) =
+            self.view.focus_hit(target)
         else {
             return Ok(None);
         };
@@ -376,6 +381,7 @@ impl Interaction<'_> {
             && (self.editor.input.entry.is_some() || self.editor.input.search);
         self.text().sync_caret_timer(false);
         let had_popup = self.editor.input.dropdown.take().is_some();
+        let was_recording = self.editor.input.recording.take().is_some();
         let had_press = self.ui.pointer.pressed.take().is_some()
             | self.ui.pointer.pressed_history.take().is_some();
         let control_press = self.ui.surface.renderer.cancel_control_press();
@@ -392,7 +398,7 @@ impl Interaction<'_> {
         if let Some(effect) = drag {
             return effect;
         }
-        if caret_changed || had_popup || control_press || history_press {
+        if caret_changed || had_popup || control_press || history_press || was_recording {
             Effect::Paint
         } else {
             Effect::None
@@ -585,12 +591,31 @@ impl DialogKeys<'_> {
         }
     }
 
+    fn record_key(&mut self, msg: &MSG, store: &crate::settings::Preferences) -> Result<Effect> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_SHIFT};
+        let key = u16::try_from(msg.wParam)?;
+        if msg.lParam & (1 << 30) != 0 || crate::tray_hotkey::is_modifier(key) {
+            return Ok(Effect::None);
+        }
+        let mut modifiers = super::super::keyboard_win32::hotkey_modifiers();
+        if msg.lParam & (1 << 29) != 0 {
+            modifiers |= MOD_ALT;
+        }
+        if key == VK_TAB && matches!(modifiers, 0 | MOD_SHIFT) {
+            return self.tab_focus_with(store, modifiers != 0);
+        }
+        Ok(Effect::RecordHotkey(modifiers, u32::from(key)))
+    }
+
     pub(super) fn key_event(
         &mut self,
         msg: &MSG,
         store: &crate::settings::Preferences,
     ) -> Result<Effect> {
         use windows_sys::Win32::UI::WindowsAndMessaging::WM_SYSKEYDOWN;
+        if self.input.editor.input.recording.is_some() {
+            return self.record_key(msg, store);
+        }
         match msg.message {
             WM_SYSKEYDOWN
                 if msg.lParam & (1 << 29) != 0
@@ -697,6 +722,9 @@ impl DialogKeys<'_> {
     }
 
     pub(super) fn character_event(&mut self, msg: &MSG) -> Result<Effect> {
+        if self.input.editor.input.recording.is_some() {
+            return Ok(Effect::None);
+        }
         match msg.wParam {
             _ if self.input.ui.keyboard.composing && (msg.wParam < 32 || msg.wParam == 127) => {
                 Ok(Effect::None)

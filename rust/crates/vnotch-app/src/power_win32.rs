@@ -233,7 +233,7 @@ pub(super) fn rect_dips(bounds: RECT, scale: f64) -> [f64; 4] {
 }
 
 pub(super) fn capture_handoff(
-    image: &image::RgbaImage,
+    (image, glass_opacity): (&image::RgbaImage, Option<f64>),
     (bounds, scale): (RECT, f64),
     pose: MenuSurfaceMotionState,
     velocity: [f64; 4],
@@ -246,7 +246,7 @@ pub(super) fn capture_handoff(
     rect[2] = unscaled.0;
     rect[3] = unscaled.1;
     StatusMenuHandoff {
-        outgoing_snapshot: crop_status_content(image, unscaled, scale),
+        outgoing_snapshot: crop_status_content(image, unscaled, scale, glass_opacity),
         forward: true,
         rect,
         velocity,
@@ -363,6 +363,7 @@ pub(super) struct Popup {
     handoff: Option<StatusMenuHandoff>,
     outgoing: Option<OutgoingWindow>,
     morph: StatusMenuMorph,
+    glass: super::glass_win32::MenuGlass,
     closing: Option<CloseFade>,
     last_bounds: Option<RECT>,
     last: f64,
@@ -531,7 +532,7 @@ mod tests {
             bottom: 157,
         };
         let img = image::RgbaImage::from_pixel(160, 120, image::Rgba([0, 0, 0, 255]));
-        let handoff = capture_handoff(&img, (bounds, 1.0), live, [12.0, -4.0, 8.0, 16.0]);
+        let handoff = capture_handoff((&img, None), (bounds, 1.0), live, [12.0, -4.0, 8.0, 16.0]);
         let (seeded, pending) = opening_handoff(Some(handoff), false);
         assert!(pending.is_some());
         assert!((seeded.scale_x - 0.95).abs() < 1e-9 && (seeded.opacity - 0.42).abs() < 1e-9);
@@ -623,6 +624,7 @@ impl Popup {
         frame: &Frame,
         (offset, work): (f64, RECT),
         (scale, bounds): (f64, &mut Option<RECT>),
+        redraw: bool,
     ) -> Result<()> {
         let target = (WIDTH, self.view.height);
         self.morph.retarget_size(target);
@@ -631,10 +633,6 @@ impl Popup {
         pose.x += dx;
         pose.y += dy;
         let size = self.morph.current_size(target);
-        let composed = self.morph.compose(&self.view.image, target, scale);
-        let source = composed.unwrap_or(&self.view.image);
-        let first = upload(&mut self.surface, source, pose, scale)?;
-        let surface = self.surface.as_ref().ok_or("Missing power surface")?;
         let mut pos = power_pos(frame, offset, pose, scale);
         let panel = fit_panel(
             &mut pos,
@@ -642,7 +640,21 @@ impl Popup {
             (scale * pose.scale_x, scale * pose.scale_y),
             size,
         );
-        surface.show_at(self.hwnd, pos, crate::render::byte(255.0 * pose.opacity))?;
+        let first = self.surface.is_none();
+        let panel = if self.glass.enabled() {
+            self.glass.present(
+                (self.hwnd, &mut self.surface),
+                (&self.view.image, redraw),
+                (panel, (LEFT, TOP)),
+            )?
+        } else {
+            let composed = self.morph.compose(&self.view.image, target, scale);
+            let source = composed.unwrap_or(&self.view.image);
+            upload(&mut self.surface, source, pose, scale)?;
+            let surface = self.surface.as_ref().ok_or("Missing power surface")?;
+            surface.show_at(self.hwnd, pos, crate::render::byte(255.0 * pose.opacity))?;
+            panel
+        };
         self.last_bounds = Some(panel);
         *bounds = Some(panel);
         if first {
@@ -677,6 +689,7 @@ impl Popup {
             handoff,
             outgoing,
             morph: StatusMenuMorph::default(),
+            glass: Default::default(),
             closing: None,
             last_bounds: None,
             last,
@@ -711,7 +724,8 @@ impl Popup {
     pub(super) fn capture_handoff(&self, scale: f64) -> Option<StatusMenuHandoff> {
         let bounds = self.closing.is_none().then_some(self.last_bounds?)?;
         Some(capture_handoff(
-            self.morph.presented(&self.view.image),
+            self.glass
+                .handoff_controls(self.morph.presented(&self.view.image)),
             (bounds, scale),
             self.motion,
             self.morph.velocity(),
@@ -719,7 +733,11 @@ impl Popup {
     }
 
     pub fn moving(&self) -> bool {
-        self.closing.is_some() || !self.settled || self.morph.moving() || self.worker.is_some()
+        self.closing.is_some()
+            || !self.settled
+            || self.morph.moving()
+            || self.glass.moving()
+            || self.worker.is_some()
     }
 
     fn begin_close(&mut self, now: f64) -> bool {
@@ -864,7 +882,29 @@ pub(super) struct MenuFrame<'a> {
     pub(super) scale: f64,
     pub(super) locale: &'a vnotch_core::i18n::LocaleService,
     pub(super) settings: &'a super::NotchSettings,
+    pub(super) live: bool,
     pub(super) reduced: bool,
+}
+
+impl MenuFrame<'_> {
+    pub(super) fn button(&self, menu: StatusMenu) -> crate::canvas::Rect {
+        let area = HIT_AREA.get();
+        let id = menu as usize;
+        let frame = self.frame;
+        let usage = f64::from(frame.page == NotchView::AiUsage);
+        let dx = frame.controls.dx[id] + frame.controls.pull[id].0;
+        let dy = if id == 2 {
+            frame.network_y
+        } else {
+            frame.status_y
+        };
+        let extra = if id == 1 { frame.battery.extra() } else { 0. };
+        let x =
+            f64::from(area.right) / self.scale - self.offset + usage * (frame.usage_x - 1.) + dx;
+        let y = f64::from(area.top) / self.scale + dy + usage + frame.controls.pull[id].1;
+        let width = crate::control_center::width(id) + extra;
+        [x - width * 0.5, y, width, 28.]
+    }
 }
 
 impl Surface {
@@ -881,6 +921,7 @@ impl Surface {
             center,
             scale: self.scale,
             locale: &self.renderer.locale,
+            live: self.renderer.live_glass(),
             settings,
             reduced,
         }
@@ -896,18 +937,39 @@ impl Popup {
     ) -> Result<()> {
         let now = context.now;
         let reading = battery.reading();
+        let changed = self.glass.sync(
+            (self.hwnd, context.scale, now),
+            (context.settings, context.reduced, context.live),
+            context.button(StatusMenu::Power),
+            &mut self.handoff,
+        )?;
+        if changed {
+            self.morph = StatusMenuMorph::default();
+            self.motion = initial_motion(true);
+            self.dirty = true;
+        }
         self.poll();
         self.sync_battery(reading, probe);
         let redraw = self.dirty
             || battery.animating(now)
             || self.view.animating()
             || (self.menu.offset - self.scroll_target).abs() > f64::EPSILON;
-        if self.settled && !redraw && self.handoff.is_none() && !self.morph.moving() {
+        if !self.glass.enabled()
+            && self.settled
+            && !redraw
+            && self.handoff.is_none()
+            && !self.morph.moving()
+        {
             return Ok(());
         }
         self.advance(now, context.reduced);
-        self.view.set_morphing(self.morph.moving());
+        self.view
+            .set_morphing(self.glass.enabled() || self.morph.moving());
         if redraw {
+            let _overlay = self
+                .glass
+                .enabled()
+                .then(crate::canvas::GlassOverlay::begin);
             let accent = &context.settings.accent_color;
             self.view
                 .draw(&self.menu, reading, context.locale, accent)?;
@@ -923,6 +985,7 @@ impl Popup {
             context.frame,
             (context.offset, work),
             (context.scale, bounds),
+            redraw,
         )
     }
 }
@@ -1127,11 +1190,18 @@ impl StatusMenus<'_> {
             return Ok(());
         };
         if let Some(fade) = popup.closing {
-            if fade.paint(
-                (&mut popup.motion, popup.last_bounds),
-                (popup.hwnd, &mut popup.surface),
-                ((&popup.morph, &popup.view.image), (now, self.surface.scale)),
-            )? {
+            let done = if popup.glass.enabled() {
+                popup
+                    .glass
+                    .close((popup.hwnd, &mut popup.surface), &popup.view.image, now)?
+            } else {
+                fade.paint(
+                    (&mut popup.motion, popup.last_bounds),
+                    (popup.hwnd, &mut popup.surface),
+                    ((&popup.morph, &popup.view.image), (now, self.surface.scale)),
+                )?
+            };
+            if done {
                 StatusMenu::Power.close(self);
             }
             return Ok(());
@@ -1245,7 +1315,7 @@ impl StatusMenus<'_> {
                 );
                 let inside = in_menu_surface(point, (WIDTH, popup.view.height));
                 let latch_changed = popup.view.set_highlight_latch(inside && hit.is_none());
-                if popup.menu.focus == hit && !latch_changed {
+                if popup.menu.focus == hit && !latch_changed && !popup.view.drag_button(point) {
                     return Ok(false);
                 }
                 popup.menu.focus = hit;
@@ -1267,6 +1337,7 @@ impl StatusMenus<'_> {
                 popup.menu.focus = hit;
                 popup.pressed = hit;
                 popup.view.set_pressed(hit);
+                popup.view.drag_button(point);
             }
             WM_LBUTTONUP => {
                 popup.view.set_pressed(None);
@@ -1455,6 +1526,7 @@ pub(super) fn upload(
             )
         });
     let image = resized.as_ref().unwrap_or(source);
+    surface.reset_composition();
     surface.upload_subrect(image)?;
     Ok(first)
 }

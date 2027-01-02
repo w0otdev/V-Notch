@@ -5,6 +5,7 @@ mod chat_view;
 mod frames;
 #[path = "spotlight_motion.rs"]
 mod motion;
+pub(crate) use motion::{Glide, Scalar};
 #[path = "spotlight_preferences.rs"]
 mod preferences;
 #[path = "spotlight_search.rs"]
@@ -17,6 +18,14 @@ mod view;
 mod win32;
 #[path = "spotlight_worker.rs"]
 mod worker;
+
+pub(crate) fn draw_solid_trash(
+    surface: &mut crate::canvas::Canvas<'_>,
+    center: (f64, f64),
+    style: (f64, crate::canvas::Color),
+) {
+    solid_icons::draw(surface, solid_icons::SolidIcon::Trash, center, style);
+}
 
 #[path = "spotlight_ai.rs"]
 mod ai;
@@ -346,8 +355,21 @@ impl Spotlight {
         self.shell.events.pop_front()
     }
 
-    pub(super) fn apply_invisible(&self, enabled: bool) {
+    pub(super) fn apply_invisible(&mut self, enabled: bool) -> Result<()> {
         super::apply_visibility(self.shell.host.hwnd, enabled);
+        if self.settings.invisible_mode != enabled {
+            self.settings.invisible_mode = enabled;
+            if self.scene.glass.worker.is_some() && self.shell.visibility.needs_glass_redraw() {
+                let now = self.now();
+                self.session().frame_update().presentation().render(now)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn sync_interaction_sounds(&mut self, data: &NotchSettings) {
+        self.settings.enable_interaction_sounds = data.enable_interaction_sounds;
+        self.settings.interaction_sound_volume = data.interaction_sound_volume;
     }
 
     pub fn apply_settings(&mut self, settings: &NotchSettings, reduced: bool) -> Result<()> {
@@ -383,7 +405,7 @@ impl Spotlight {
         self.scene.frame.animation_fps = super::frame_clock::dialog_fps(settings, None);
         self.settings = settings.clone();
         self.set_reduced_motion(reduced);
-        self.apply_invisible(settings.invisible_mode);
+        super::apply_visibility(self.shell.host.hwnd, settings.invisible_mode);
         self.session()
             .frame_update()
             .presentation()
@@ -554,11 +576,20 @@ impl WindowSession<'_> {
 
     fn dispatch(&mut self, msg: &MSG) -> Result<Option<bool>> {
         match self.shell.route(msg, self.launch.dialog) {
-            WindowMessage::Toggle => self.toggle()?,
+            WindowMessage::Toggle => {
+                self.toggle()?;
+                return Ok(Some(true));
+            }
             WindowMessage::Keys => self.keys()?,
             WindowMessage::Replies => self.replies()?,
             WindowMessage::Glass => {
-                self.scene.glass.receive(self.scene.frame.surface.as_mut());
+                if self.shell.visibility.needs_glass_redraw()
+                    && self.scene.glass.receive(self.scene.frame.surface.as_mut())
+                {
+                    let now = elapsed_ms(self.epoch);
+                    self.frame_update().presentation().refresh_glass(now)?;
+                }
+                return Ok(Some(true));
             }
             WindowMessage::ReleaseMemory => {
                 self.chat.ai_memory.release_hidden(
@@ -571,7 +602,10 @@ impl WindowSession<'_> {
             WindowMessage::Ignore => return Ok(Some(false)),
             WindowMessage::Refresh => {}
             WindowMessage::Scale => self.sync_surface()?,
-            WindowMessage::Close => self.close()?,
+            WindowMessage::Close => {
+                self.close()?;
+                return Ok(Some(true));
+            }
             WindowMessage::Input => return self.editor_input(msg),
         }
         Ok(None)

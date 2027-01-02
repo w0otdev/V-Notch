@@ -120,25 +120,36 @@ impl TextInput<'_> {
                 .entry
                 .is_some_and(|f| !self.editor.entry_text(f).is_empty())
         };
-        let cmd = self.popup_text_menu(point, (masked, has_sel, has_text));
+        let items = text_menu_items(
+            &self.surface.renderer.locale,
+            (self.editor.can_undo(), self.editor.can_redo()),
+            (masked, has_sel, has_text),
+        );
+        if self
+            .editor
+            .data
+            .notch_style
+            .eq_ignore_ascii_case("liquidglass")
+            && crate::glass::GlassAccess::system().for_liquid_glass()
+                == crate::glass::GlassAccess::Live
+        {
+            self.surface.renderer.open_text_menu(point, items);
+            return Ok(Effect::Paint);
+        }
+        let cmd = self.popup_text_menu(point, items);
         self.run_text_menu_command(cmd)
     }
 
     pub(super) fn popup_text_menu(
         &self,
         point: (f64, f64),
-        (masked, has_sel, has_text): (bool, bool, bool),
+        items: [(usize, String, bool); 8],
     ) -> i32 {
         let px = |v: f64| vnotch_core::platform::round_to_i32_ties_even(v * self.surface.scale);
         let mut screen = POINT {
             x: px(point.0),
             y: px(point.1),
         };
-        let items = text_menu_items(
-            &self.surface.renderer.locale,
-            (self.editor.can_undo(), self.editor.can_redo()),
-            (masked, has_sel, has_text),
-        );
         let rtl_flag = if self.surface.renderer.rtl {
             TPM_LAYOUTRTL_FLAG
         } else {

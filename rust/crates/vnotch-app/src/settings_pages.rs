@@ -4,11 +4,16 @@ use crate::settings::{Cleanup, Transfer};
 use crate::settings_editor::{CONTROLS, Choice, Entry, List, Slider, color, order};
 use crate::settings_glass::GlassField;
 use crate::translation_models::{self, Operation};
+use crate::tray_hotkey::Shortcut;
 use crate::update::Status;
 use vnotch_core::platform::nav_tabs::{SUPPORTED_NAV_TAB_KEYS, parse_unique_tokens};
 use vnotch_core::settings::NotchSettings;
 
 pub(super) const CARD_RADIUS: f64 = 18.0;
+
+pub(super) fn card_color() -> Color {
+    tint([8; 3], WHITE, 0.06)
+}
 
 const STAR_PATH: [[f64; 2]; 10] = [
     [12.0, 2.0],
@@ -59,7 +64,7 @@ fn entry_key(entry: Entry) -> String {
         Entry::Number(index) => format!("entry.number.{index}"),
         Entry::UsageColor(index) => format!("entry.usageColor.{index}"),
         Entry::City => "entry.city".into(),
-        Entry::ClipboardHotkey => "entry.clipboardHotkey".into(),
+        Entry::Hotkey(kind) => kind.label().into(),
         Entry::Youtube => "entry.youtube".into(),
         Entry::AiKey => "entry.aiKey".into(),
         Entry::AiModel => "entry.aiModel".into(),
@@ -317,7 +322,6 @@ impl Ui<'_> {
     pub(super) fn page_height(&self) -> f64 {
         match self.editor.section {
             Section::Devices => 406.0,
-            Section::Skins => 202.64,
             _ => 500.0,
         }
     }
@@ -326,7 +330,6 @@ impl Ui<'_> {
         let section = self.editor.section;
         match section {
             Section::Devices => self.devices(top),
-            Section::Skins => self.skins(top),
             _ => Ok(()),
         }
     }
@@ -467,44 +470,8 @@ impl Ui<'_> {
         Ok(height)
     }
 
-    pub(super) fn glass_page_animated(
-        &mut self,
-        top: f64,
-        pose: (f64, f64, f64),
-        is_glass: bool,
-    ) -> Result<f64> {
-        let (stretch, opacity, slide_y) = pose;
-        if stretch >= 1.0 && opacity >= 1.0 && slide_y.abs() <= f64::EPSILON && is_glass {
-            return self.glass_page(top);
-        }
-        let first = self.hits.len();
-        let mut measured = 202.64;
-        self.draw_scaled_layer(
-            (228.0, top, 604.0, 1420.0),
-            (202.64 + 1217.36 * stretch, opacity, slide_y),
-            |ui| {
-                measured = ui.glass_page(top)?;
-                Ok(())
-            },
-        )?;
-        if !is_glass {
-            self.hits.truncate(first);
-        }
-        Ok(202.64 + (measured - 202.64) * stretch)
-    }
-
     fn skins(&mut self, top: f64) -> Result<()> {
-        let width = if self.editor.searching()
-            || self
-                .editor
-                .data
-                .notch_style
-                .eq_ignore_ascii_case("liquidglass")
-        {
-            self.control_right - 254.0
-        } else {
-            568.0
-        };
+        let width = self.control_right - 254.0;
         self.text("settings.skin", 254.0, top + 38.0, width, 14.0, TEXT)?;
         self.experimental("settings.skin", top + 36.0, 822.0)?;
         let h = self.wrapped("settings.skin.hint", 254.0, top + 61.0, width, 12.0, 18.0)?;
@@ -522,22 +489,28 @@ impl Ui<'_> {
         self.component(y, 44.0, |ui| {
             let x = if matches!(entry, Entry::UsageColor(_)) {
                 338.0
-            } else if entry == Entry::ClipboardHotkey || ui.editor.searching() {
+            } else if matches!(entry, Entry::Hotkey(_)) || ui.editor.searching() {
                 254.0
             } else {
                 282.0
             };
             let width = ui.control_right - x;
             let rect = [x, y, width, 44.0];
-            let focused = ui.editor.input.entry == Some(entry);
+            let focused = match entry {
+                Entry::Hotkey(kind) => ui.editor.input.recording == Some(kind),
+                _ => ui.editor.input.entry == Some(entry),
+            };
             let key = entry_key(entry);
             let (hover, focus) = ui.feedback.input_box(
                 &key,
                 (x + width * 0.5, y + 22.0 + ui.canvas.target.origin.1),
                 focused,
             );
-            let invalid_color =
-                matches!(entry, Entry::UsageColor(i) if ui.editor.accounts.usage_invalid[i]);
+            let invalid_color = match entry {
+                Entry::Hotkey(kind) => ui.editor.hotkey_error(kind).is_some(),
+                Entry::UsageColor(i) => ui.editor.accounts.usage_invalid[i],
+                _ => false,
+            };
             if invalid_color {
                 ui.canvas.fill(rect, 12.0, [242, 139, 130]);
             } else if focus >= 1.0 {
@@ -560,6 +533,20 @@ impl Ui<'_> {
             } else {
                 [229, 229, 234]
             };
+            if let Entry::Hotkey(kind) = entry {
+                let value = kind.value(&ui.editor.data);
+                let display = if focused {
+                    ui.locale.get("settings.hotkey.recording")
+                } else if value.trim().is_empty() {
+                    ui.locale.get("settings.hotkey.assign")
+                } else {
+                    value.to_owned()
+                };
+                ui.canvas
+                    .menu_text(&display, (x + 17.0, y + 22.0, width - 34.0), (13.0, ink))?;
+                ui.hits.push((rect, Action::Record(kind)));
+                return Ok(());
+            }
             if focused || entry == Entry::Youtube && ui.editor.youtube_visible {
                 let line = super::EntryLine::new(ui.canvas.font, ui.editor, entry, rect)?;
                 line.draw(
@@ -1106,6 +1093,9 @@ impl Ui<'_> {
     }
 
     fn model_progress_detail(&self) -> String {
+        if self.editor.model.stage == crate::settings_editor::ModelStage::Runtime {
+            return "LLamaSharp".to_owned();
+        }
         let total = if self.editor.model.total_bytes > 0 {
             self.editor.model.total_bytes
         } else {
@@ -1282,16 +1272,20 @@ impl Ui<'_> {
         let [x, y, w, h] = rect;
         let cy = y + h * 0.5;
         let center = (x + w * 0.5, cy + self.canvas.target.origin.1);
-        let (hover, press, focused, angle_t) = self.feedback.expander(key, center, expanded);
+        let (hover, press, focused, angle_t, button) =
+            self.feedback.expander(key, center, expanded);
+        let drawn = button.rect(rect);
+        let [x, y, w, h] = drawn;
+        let cy = y + h * 0.5;
         let border = if focused {
             self.accent
         } else {
             tint([35; 3], [50; 3], hover)
         };
         let fill = tint(tint([26; 3], [35; 3], hover), [22; 3], press);
-        self.canvas.fill(rect, 10.0, border);
-        self.canvas
-            .fill([x + 1.0, y + 1.0, w - 2.0, h - 2.0], 9.0, fill);
+        let radius = button.radius(10.0);
+        self.canvas.glass_pill(drawn, radius, (fill, press));
+        self.canvas.rounded_ring(drawn, radius, (1.0, border));
         let angle = angle_t * std::f64::consts::FRAC_PI_2;
         let chevron = rotated_chevron(
             (x + 16.0, cy),
@@ -1470,19 +1464,14 @@ impl Ui<'_> {
         );
         let [bx, by, bw, bh] = button;
         let bcenter = (bx + bw * 0.5, by + bh * 0.5 + self.canvas.target.origin.1);
-        let (hover, press, _) =
+        let (hover, press, _, transform) =
             self.feedback
                 .button("settings.donating.star.button", bcenter, true);
-        let scale = 1.0 - press * 0.014;
-        let (w, h) = (bw * scale, bh * scale);
-        let bounds = [bx + (bw - w) * 0.5, by + (bh - h) * 0.5, w, h];
-        self.canvas.target.opacity = opacity * (1.0 - 0.1 * press);
-        self.canvas.glass_pill(bounds, h * 0.5, (self.accent, 1.0));
-        if hover > 0.0 {
-            self.canvas.target.opacity = opacity * hover;
-            self.canvas.glass_pill(bounds, h * 0.5, (self.strong, 1.0));
-        }
-        self.canvas.target.opacity = opacity;
+        let scale = transform.scale;
+        let bounds = transform.rect(button);
+        let w = bounds[2];
+        let center = center + transform.offset.1;
+        self.glass_button(bounds, tint(self.accent, self.strong, hover), 1.0, press)?;
         self.canvas.fill_polygon(
             &star_points((bounds[0] + 25.0 * scale, center), 14.0 * scale, (1.0, 0.0)),
             [255, 160, 0],
@@ -1631,20 +1620,16 @@ impl Ui<'_> {
             self.component(top + 511.0, 32.0, |ui| {
                 let rect = [x, top + 511.0, 91.0, 32.0];
                 let center = (x + 45.5, top + 527.0 + ui.canvas.target.origin.1);
-                let (hover, press, focused) = ui.feedback.button(url, center, false);
-                let scale = 1.0 - press * 0.014;
-                let (w, h) = (91.0 * scale, 32.0 * scale);
-                let bounds = [x + (91.0 - w) * 0.5, top + 511.0 + (32.0 - h) * 0.5, w, h];
+                let (hover, press, focused, transform) = ui.feedback.button(url, center, false);
+                let bounds = transform.rect(rect);
                 let base = if focused { [36; 3] } else { [24; 3] };
-                let opacity = ui.canvas.target.opacity;
-                ui.canvas.glass_pill(bounds, h * 0.5, (base, 1.0));
-                if hover > 0.0 {
-                    ui.canvas.target.opacity = opacity * hover * (14.0 / 255.0);
-                    ui.canvas.fill(bounds, h * 0.5, WHITE);
-                    ui.canvas.target.opacity = opacity;
-                }
-                ui.canvas
-                    .label("GitHub", (x + 45.5, top + 527.0), (12.0, TEXT))?;
+                let face = tint(base, WHITE, hover * (14.0 / 255.0));
+                ui.glass_button(bounds, face, 1.0, press)?;
+                ui.canvas.label(
+                    "GitHub",
+                    transform.point((x + 45.5, top + 527.0)),
+                    (12.0, TEXT),
+                )?;
                 ui.hits.push((rect, Action::Link(url)));
                 Ok(())
             })?;
@@ -1759,17 +1744,17 @@ impl Ui<'_> {
             self.component(y + 130.0, 40.0, |ui| {
                 let target = &mut ui.canvas.target;
                 let state = ui.editor.update_icons[index];
-                let size = state.scale() * 36.0;
-                let position = (
-                    785.2 - size / 2.0 + target.origin.0,
-                    y + 150.0 - size / 2.0 + target.origin.1,
-                );
-                super::icon::paint(
+                let rect = crate::motion::ButtonTransform::scaled(state.scale()).rect([
+                    785.2 - 18.0 + target.origin.0,
+                    y + 150.0 - 18.0 + target.origin.1,
+                    36.0,
+                    36.0,
+                ]);
+                super::icon::paint_rect(
                     target,
                     shape,
-                    position,
+                    rect,
                     (
-                        size,
                         36.0,
                         if state.highlighted { ui.strong } else { TEXT },
                         super::icon::FillRule::EvenOdd,
@@ -1783,68 +1768,83 @@ impl Ui<'_> {
         Ok(y - top + 131.0)
     }
 
+    fn grouped_flag(
+        &mut self,
+        key: &str,
+        field: Flag,
+        x: f64,
+        y: f64,
+        divider: bool,
+    ) -> Result<f64> {
+        let right = 812.2;
+        let width = right - x - 80.0;
+        let title = self.wrap_lines(&self.locale.get(key), width, 15.5)?;
+        let hint = self.wrap_lines(&self.locale.get(&format!("{key}.hint")), width, 12.5)?;
+        let title_height = crate::canvas::layout_count(title.len()) * 19.0;
+        let height =
+            26.0 + (title_height + 3.0 + crate::canvas::layout_count(hint.len()) * 16.0).max(34.0);
+        self.component(y, height, |ui| {
+            if divider {
+                ui.canvas
+                    .fill([x, y, right - x, 1.0], 0.0, tint(ui.card_fill, WHITE, 0.08));
+            }
+            if title.len() == 1 {
+                ui.text(key, x, y + 22.5, width, 15.5, WHITE)?;
+            } else {
+                ui.draw_colored_lines(&title, (x, y + 22.5), (15.5, 19.0), WHITE)?;
+            }
+            ui.draw_lines(&hint, (x, y + 24.0 + title_height), 12.5, 16.0)?;
+            ui.switch(
+                key,
+                right - 30.0,
+                y + height * 0.5,
+                (field.read)(&ui.editor.data),
+            )?;
+            ui.hits
+                .push(([x, y, right - x, height], Action::Toggle(field.write)));
+            Ok(height)
+        })
+    }
+
     pub(super) fn behavior(&mut self, top: f64) -> Result<f64> {
         self.card(top, self.card_height - bottom_space(Section::Behavior));
-        let mut y = top + 43.0;
+        let mut y = top;
         for &(key, field) in rows(Section::Behavior) {
-            self.flag(key, 254.0, y, field)?;
-            let height = self.wrapped(
-                &format!("{key}.hint"),
-                254.0,
-                y + if key == "settings.interactionSounds" {
-                    34.0
-                } else {
-                    32.0
-                },
-                551.0,
-                12.0,
-                18.0,
-            )?;
-            y += 72.0 + height;
+            y += self.grouped_flag(key, field, 247.0, y, y > top)?;
             let data = &self.editor.data;
             match key {
                 "settings.interactionSounds" => {
-                    y += 24.0
-                        + self.child_slider(
-                            Slider::Volume,
-                            y - 30.0,
-                            data.enable_interaction_sounds,
-                        )?;
+                    y +=
+                        self.child_slider(Slider::Volume, y, data.enable_interaction_sounds)? + 13.0
                 }
                 "settings.hoverExpand" => {
-                    y += 42.0
-                        + self.child_slider(Slider::Hover, y - 12.0, data.enable_hover_expand)?;
+                    y += self.child_slider(Slider::Hover, y, data.enable_hover_expand)? + 13.0
                 }
                 "settings.idleAutoHide" => {
-                    y += 42.0
-                        + self.child_slider(
-                            Slider::IdleDelay,
-                            y - 12.0,
-                            data.enable_idle_auto_hide,
-                        )?;
+                    y += self.child_slider(Slider::IdleDelay, y, data.enable_idle_auto_hide)? + 13.0
                 }
-                "settings.systemNotify" => y += self.notification_options(y + 2.0)?,
+                "settings.systemNotify" => y += self.notification_options(y + 18.0)? + 18.0,
                 _ => {}
             }
         }
-        self.component(y - 19.4, 20.0, |ui| {
-            ui.canvas.menu_text(
-                &ui.locale.get("settings.clipboardHotkey"),
-                (254.0, y - 9.4, 551.2),
-                (14.0, TEXT),
-            )?;
-            Ok(())
-        })?;
-        self.field(Entry::ClipboardHotkey, y + 12.0)?;
+        y += 32.0;
+        for kind in Shortcut::ALL {
+            self.text(kind.label(), 254.0, y - 9.4, 551.2, 14.0, TEXT)?;
+            self.field(Entry::Hotkey(kind), y + 12.0)?;
+            if let Some(error) = self.editor.hotkey_error(kind) {
+                y += self.wrapped(error, 254.0, y + 74.2, 551.2, 12.0, 18.0)?;
+            }
+            y += 117.0;
+        }
         let hint = self.wrapped(
-            self.editor.hotkey_hint(),
+            "settings.clipboardHotkey.hint",
             254.0,
-            y + 74.2,
+            y - 42.8,
             551.2,
             12.0,
             18.0,
         )?;
-        Ok(y + 117.0 + hint - top)
+        Ok(y + hint - top)
     }
 
     fn branch(&mut self, x: f64, y: f64, height: f64) {
@@ -1922,13 +1922,12 @@ impl Ui<'_> {
     }
 
     pub(super) fn card(&mut self, top: f64, height: f64) {
+        self.card_at([229.0, top, 601.2, height]);
+    }
+
+    pub(super) fn card_at(&mut self, [left, top, width, height]: [f64; 4]) {
         self.canvas
-            .fill([229.0, top, 601.2, height], CARD_RADIUS, [22; 3]);
-        self.canvas.fill(
-            [230.0, top + 1.0, 599.2, height - 2.0],
-            CARD_RADIUS - 1.0,
-            self.card_fill,
-        );
+            .fill([left, top, width, height], CARD_RADIUS, self.card_fill);
     }
 
     pub(super) fn system(&mut self, top: f64) -> Result<f64> {
@@ -2079,7 +2078,7 @@ impl Ui<'_> {
         );
         self.component(top + 21.0, 36.0, |ui| {
             ui.text(options[0].0, 269.0, top + 40.8, 455.0, 14.0, TEXT)?;
-            ui.switch(options[0].0, 764.2, top + 39.0, local);
+            ui.switch(options[0].0, 760.2, top + 39.0, local)?;
             ui.hits.push((
                 [269.0, top + 21.0, 521.2, 36.0],
                 Action::Toggle(options[0].1.write),
@@ -2293,7 +2292,7 @@ impl Ui<'_> {
                 14.0,
                 TEXT,
             )?;
-            ui.switch("settings.enableSpotifyCanvas", 779.2, y + 30.0, enabled);
+            ui.switch("settings.enableSpotifyCanvas", 775.2, y + 30.0, enabled)?;
             if canvas_available {
                 ui.hits
                     .push(([282.0, y + 12.0, 523.2, 36.0], Action::Canvas));
@@ -2519,24 +2518,30 @@ impl Ui<'_> {
     ) -> Result<()> {
         let selected = index == self.editor.provider;
         let center = (282.0 + 261.6, y + 31.0 + self.canvas.target.origin.1);
-        let (hover, press, focused) = self.feedback.lyrics_row_press(name, center);
-        let scale = lift_scale * (1.0 - press * 0.012);
-        let (sw, sh) = (523.2 * scale, 62.0 * scale);
-        let rect = [282.0 + (523.2 - sw) * 0.5, y + (62.0 - sh) * 0.5, sw, sh];
+        let (hover, button, focused) = self.feedback.lyrics_row_press(name, center);
+        let scale = lift_scale * button.scale;
+        let origin = self.canvas.target.origin;
+        if !lifted {
+            self.canvas.target.origin = button.point(origin);
+        }
+        let row = crate::motion::ButtonTransform::scaled(scale);
+        let rect = row.rect([282.0, y, 523.2, 62.0]);
+        let [_, _, sw, sh] = rect;
+        let radius = row.radius(12.0);
         let opacity = self.canvas.target.opacity;
         if lifted {
             self.canvas
-                .fill(rect, 12.0, tint([76, 76, 84], self.accent, 0.35));
+                .fill(rect, radius, tint([76, 76, 84], self.accent, 0.35));
             self.canvas.fill(
                 [rect[0] + 1.0, rect[1] + 1.0, sw - 2.0, sh - 2.0],
-                11.0,
+                radius - 1.0,
                 [36, 37, 40],
             );
         }
         let hi = hover.max(f64::from(focused));
         if hi > 0.0 {
             self.canvas.target.opacity = opacity * hi * (14.0 / 255.0);
-            self.canvas.fill(rect, 12.0, WHITE);
+            self.canvas.fill(rect, radius, WHITE);
         }
         self.canvas.target.opacity = opacity;
         self.canvas.left(
@@ -2577,6 +2582,7 @@ impl Ui<'_> {
         for dy in [28.0, 31.0, 34.0] {
             self.canvas.fill([779.0, y + dy, 12.0, 1.2], 0.0, grip);
         }
+        self.canvas.target.origin = origin;
         self.hits.push((
             [282.0, y, 523.2, 62.0],
             Action::Priority(List::Lyrics, index),
@@ -2778,6 +2784,36 @@ impl Ui<'_> {
     ) -> Result<()> {
         let (options, selected) = kind.options(self.editor, self.locale);
         let [x, y, w, h] = bounds;
+        if matches!(
+            kind,
+            Choice::Idle | Choice::ClockStyle | Choice::Skin | Choice::Opening | Choice::Provider
+        ) && (2..=4).contains(&options.len())
+            && let Some(index) = selected
+        {
+            let mut width = 100.0;
+            for label in &options {
+                width = f64::max(
+                    width,
+                    self.canvas.font.label(label, 12.8)?.advance / self.canvas.target.scale + 24.0,
+                );
+            }
+            width *= crate::canvas::layout_count(options.len());
+            if width <= w {
+                let first = self.hits.len();
+                let opacity = self.canvas.target.opacity;
+                if disabled {
+                    self.canvas.target.opacity *= 0.45;
+                }
+                let result = self.segmented(choice_key(kind), [x, y, w, h], &options, index, |i| {
+                    Action::Select(kind, i)
+                });
+                if disabled {
+                    self.hits.truncate(first);
+                    self.canvas.target.opacity = opacity;
+                }
+                return result;
+            }
+        }
         let value = selected
             .and_then(|idx| options.get(idx))
             .cloned()
@@ -2794,8 +2830,8 @@ impl Ui<'_> {
             .input
             .dropdown
             .is_some_and(|popup| popup.kind == kind);
-        let (hover, press, focused, open_t) = if disabled {
-            (0.0, 0.0, false, f64::from(open))
+        let (hover, press, focused, open_t, button) = if disabled {
+            (0.0, 0.0, false, f64::from(open), Default::default())
         } else {
             self.feedback.combo(
                 choice_key(kind),
@@ -2808,30 +2844,33 @@ impl Ui<'_> {
         } else {
             [25, 25, 28]
         };
-        self.canvas.group(bounds, |canvas| {
-            canvas.fill(bounds, 12.0, [43; 3]);
+        let drawn = button.rect(bounds);
+        let [x, y, w, h] = drawn;
+        let radius = button.radius(12.0);
+        self.canvas.group(drawn, |canvas| {
+            canvas.fill(drawn, radius, [43; 3]);
             if open {
                 canvas.fill([x, y + h * 0.5, w, h * 0.5], 0.0, [43; 3]);
                 canvas.fill([x + 1.0, y + h * 0.5, w - 2.0, h * 0.5], 0.0, background);
             }
-            canvas.fill([x + 1.0, y + 1.0, w - 2.0, h - 1.0], 11.0, background);
+            canvas.glass_pill(
+                [x + 1.0, y + 1.0, w - 2.0, h - 1.0],
+                radius - 1.0,
+                (background, if open { 0.0 } else { press }),
+            );
             if hover > 0.0 {
                 let prev = canvas.target.opacity;
                 canvas.target.opacity = prev * hover * (12.0 / 255.0);
-                canvas.fill([x + 1.0, y + 1.0, w - 2.0, h - 2.0], 11.0, WHITE);
+                canvas.fill([x + 1.0, y + 1.0, w - 2.0, h - 2.0], radius - 1.0, WHITE);
                 canvas.target.opacity = prev;
             }
         });
-        let scale = 1.0 - press * 0.012;
-        let text_pad = (1.0 - scale) * w * 0.5;
-        self.canvas.left(
-            &value,
-            (x + 14.0 + text_pad, y + h * 0.5, (w - 52.0) * scale),
-            (12.0, TEXT),
-        )?;
+        let scale = button.scale;
+        self.canvas
+            .left(&value, (x + 14.0, y + h * 0.5, w - 52.0), (12.0, TEXT))?;
         let angle = open_t * std::f64::consts::PI;
         let chevron = rotated_chevron(
-            (x + w - 19.0 - text_pad, y + h * 0.5),
+            (x + w - 19.0, y + h * 0.5),
             [
                 [-4.0 * scale, -2.0 * scale],
                 [0.0, 2.0 * scale],
@@ -2873,26 +2912,24 @@ impl Ui<'_> {
         self.component(y, h, |ui| {
             let center = (529.6, y + h * 0.5 + ui.canvas.target.origin.1);
             let measured = ui.canvas.target.clip.bottom > ui.canvas.target.clip.top;
-            let (hover, press, focused, selected) = if measured {
+            let (hover, press, focused, selected, button) = if measured {
                 ui.feedback.preset(key, center, active)
             } else {
-                (0.0, 0.0, false, f64::from(active))
+                (0.0, 0.0, false, f64::from(active), Default::default())
             };
             let extra = ui.feedback.preset_row_extra(id, active, kind);
-            let scale = 1.0 - press * 0.012;
-            let (sw, sh) = (551.2 * scale, h * scale);
-            let ry = y + extra.enter_y;
-            let bounds = [254.0 + (551.2 - sw) * 0.5, ry + (h - sh) * 0.5, sw, sh];
+            let bounds = button.rect([254.0, y + extra.enter_y, 551.2, h]);
+            let [_, ry, sw, sh] = bounds;
             let opacity = ui.canvas.target.opacity * extra.enter_alpha;
             ui.canvas.target.opacity = opacity;
             let hi = hover.max(f64::from(focused));
             if hi > 0.0 {
                 ui.canvas.target.opacity = opacity * hi * 0.055;
-                ui.canvas.fill(bounds, 10.0, WHITE);
+                ui.canvas.fill(bounds, button.radius(10.0), WHITE);
             }
             if press > 0.0 {
                 ui.canvas.target.opacity = opacity * press * 0.08;
-                ui.canvas.fill(bounds, 10.0, ui.accent);
+                ui.canvas.fill(bounds, button.radius(10.0), ui.accent);
             }
             ui.canvas.target.opacity = opacity;
             ui.canvas.left(
@@ -2950,36 +2987,112 @@ impl Ui<'_> {
 
     fn toggle(&mut self, key: &str, x: f64, y: f64, checked: bool, action: Action) -> Result<()> {
         self.component(y - 18.0, 36.0, |ui| {
-            ui.text(key, x, y + 1.8, 730.0 - x, 14.0, TEXT)?;
-            ui.switch(key, ui.control_right - 26.0, y, checked);
+            ui.text(key, x, y + 1.8, ui.control_right - x - 80.0, 15.5, WHITE)?;
+            ui.switch(key, ui.control_right - 30.0, y, checked)?;
             ui.hits
                 .push(([x, y - 18.0, ui.control_right - x, 36.0], action));
             Ok(())
         })
     }
 
-    fn switch(&mut self, key: &str, x: f64, y: f64, checked: bool) {
-        use crate::canvas::tint;
+    fn switch(&mut self, key: &str, x: f64, y: f64, checked: bool) -> Result<()> {
         let center = (x, y + self.canvas.target.origin.1);
-        let ([offset, sx, sy, on], hover, focused) = self.feedback.switch(key, center, checked);
+        let ([offset, stretch, lift, on], hover, focused) =
+            self.feedback.switch(key, center, checked);
         if focused {
             self.canvas
-                .fill([x - 28.0, y - 15.0, 56.0, 30.0], 15.0, self.accent);
+                .fill([x - 32.0, y - 15.5, 64.0, 31.0], 15.5, self.accent);
             self.canvas
-                .fill([x - 26.5, y - 13.5, 53.0, 27.0], 13.5, self.card_fill);
+                .fill([x - 30.5, y - 14.0, 61.0, 28.0], 14.0, self.card_fill);
         }
-        let track = tint([46, 46, 50], WHITE, 20.0 / 255.0 * hover);
+        let track = tint(self.card_fill, WHITE, 0.21 + 0.05 * hover);
         self.canvas.fill(
-            [x - 26.0, y - 13.0, 52.0, 26.0],
-            13.0,
-            tint(track, self.accent, on),
+            [x - 30.0, y - 13.5, 60.0, 27.0],
+            13.5,
+            tint(track, [52, 199, 89], on),
         );
-        let thumb = x - 13.0 + offset;
-        self.canvas.fill(
-            [thumb - 11.0 * sx, y - 11.0 * sy, 22.0 * sx, 22.0 * sy],
-            11.0 * sy,
-            WHITE,
+        let width = (36.0 + 14.8 * lift) * stretch;
+        let height = (23.0 + 10.8 * lift) / stretch;
+        let knob = [
+            x - 10.0 + offset - width * 0.5,
+            y - height * 0.5,
+            width,
+            height,
+        ];
+        self.glass_thumb(knob, lift)
+    }
+
+    fn glass_thumb(&mut self, knob: Rect, lift: f64) -> Result<()> {
+        let height = knob[3];
+        let opacity = self.canvas.target.opacity;
+        self.canvas.target.opacity *= 1.0 - 0.78 * lift.min(1.0);
+        self.canvas.glass_pill(knob, height * 0.5, (WHITE, 0.35));
+        self.canvas.target.opacity = opacity;
+        self.button_lens(knob, lift.min(1.0))
+    }
+
+    fn segmented(
+        &mut self,
+        key: &str,
+        bounds: Rect,
+        labels: &[String],
+        selected: usize,
+        action: impl Fn(usize) -> Action,
+    ) -> Result<()> {
+        use crate::canvas::layout_count;
+        let [x, y, width, h] = bounds;
+        let step = width / layout_count(labels.len());
+        let cy = y + h * 0.5;
+        let center = (x + width * 0.5, cy + self.canvas.target.origin.1);
+        let [offset, stretch, lift, _] = self.feedback.segment(
+            key,
+            center,
+            step,
+            width - step,
+            layout_count(selected) * step,
         );
+        let track = tint(self.card_fill, WHITE, 0.09);
+        self.canvas.fill([x, cy - 17.0, width, 34.0], 17.0, track);
+        let mut texts = Vec::with_capacity(labels.len());
+        for (i, label) in labels.iter().enumerate() {
+            let left = x + layout_count(i) * step;
+            let cx = left + step * 0.5;
+            let cell = [left, y, step, h];
+            self.hits.push((cell, action(i)));
+            let (hover, _, focused, _, _) =
+                self.feedback
+                    .choice(&format!("{key}.{i}"), (cx, center.1), selected == i);
+            if focused && self.feedback.segment_focus() {
+                self.canvas
+                    .glass_outline([left, cy - 17.0, step, 34.0], 17.0, TEXT);
+            }
+            let text = self.canvas.trimmed(label, step - 12.0, 12.8)?;
+            self.canvas
+                .label(&text, (cx, cy), (12.8, tint(MUTED, TEXT, hover)))?;
+            texts.push((text, cx));
+        }
+        let w = (step + lift * (step * 0.07 + 2.8)) * stretch;
+        let rest = 34.0
+            - 2.0 * (0.5 * self.canvas.target.scale).round().max(1.0) / self.canvas.target.scale;
+        let height = (rest + lift * (44.36 - rest)) / stretch;
+        let lens = [
+            x + step * 0.5 + offset - w * 0.5,
+            cy - height * 0.5,
+            w,
+            height,
+        ];
+        let face = tint(track, WHITE, 0.145 * (1.0 - lift.min(1.0)));
+        let size = 12.8 + 1.92 * f32::from(crate::render::byte(lift.min(1.0) * 255.0)) / 255.0;
+        self.canvas.lens(lens, lift, |canvas| {
+            canvas.fill(lens, height * 0.5, face);
+            for (text, cx) in texts {
+                if (cx - lens[0] - w * 0.5).abs() < (w + step) * 0.5 {
+                    canvas.label(&text, (cx, cy), (size, WHITE))?;
+                    canvas.label(&text, (cx + 0.3, cy), (size, WHITE))?;
+                }
+            }
+            Ok(())
+        })
     }
 
     pub(super) fn appearance(&mut self, start: f64) -> Result<f64> {
@@ -3094,13 +3207,46 @@ impl Ui<'_> {
             (Choice::Expanded, "settings.expandedWidget"),
             (Choice::ClockStyle, "settings.clockPageStyle"),
         ] {
-            self.text(key, 254.0, y + 13.0, 551.2, 14.0, TEXT)?;
             let hint = self
                 .locale
                 .get(&format!("{key}.hint"))
                 .replace("{0}", &self.locale.get("settings.nav.system"))
                 .replace("{1}", &self.locale.get("settings.nav.privacy"));
-            y += 42.0 + self.wrap_value(&hint, 254.0, y + 35.0, 551.2, 12.0, 18.0)?;
+            if kind == Choice::ClockStyle {
+                let (labels, selected) = kind.options(self.editor, self.locale);
+                let mut fits = true;
+                for label in &labels {
+                    fits &= self.canvas.font.label(label, 12.8)?.advance / self.canvas.target.scale
+                        <= 88.0;
+                }
+                if fits && let Some(index) = selected {
+                    let title = self.wrap_lines(&self.locale.get(key), 245.2, 15.5)?;
+                    let lines = self.wrap_lines(&hint, 245.2, 12.5)?;
+                    let title_height = crate::canvas::layout_count(title.len()) * 19.0;
+                    let height =
+                        29.0 + title_height + crate::canvas::layout_count(lines.len()) * 16.0;
+                    self.component(y, height, |ui| {
+                        ui.canvas.fill(
+                            [247.0, y, 565.2, 1.0],
+                            0.0,
+                            tint(ui.card_fill, WHITE, 0.08),
+                        );
+                        ui.draw_colored_lines(&title, (247.0, y + 22.5), (15.5, 19.0), WHITE)?;
+                        ui.draw_lines(&lines, (247.0, y + 24.0 + title_height), 12.5, 16.0)?;
+                        ui.segmented(
+                            choice_key(kind),
+                            [512.2, y + height * 0.5 - 17.0, 300.0, 34.0],
+                            &labels,
+                            index,
+                            |i| Action::Select(kind, i),
+                        )
+                    })?;
+                    y += height;
+                    continue;
+                }
+            }
+            self.text(key, 254.0, y + 13.0, 551.2, 15.5, WHITE)?;
+            y += 42.0 + self.wrap_value(&hint, 254.0, y + 35.0, 551.2, 12.5, 18.0)?;
             self.combo([254.0, y, 551.2, 44.0], kind)?;
             y += 44.0;
             if kind == Choice::Idle {
@@ -3135,10 +3281,7 @@ impl Ui<'_> {
                     );
                 self.branch(282.0, y + 18.0, 26.0);
             }
-            self.flag(key, x, y + 18.0, field)?;
-            y += 40.0
-                + self.wrapped(&format!("{key}.hint"), x, y + 49.0, 805.2 - x, 12.0, 18.0)?
-                + 28.0;
+            y += self.grouped_flag(key, field, x, y, true)?;
             if disabled {
                 self.hits.truncate(hit_start);
             }
@@ -3162,6 +3305,15 @@ impl Ui<'_> {
         }
         self.canvas.target.opacity = opacity;
         Ok(y - start)
+    }
+
+    fn tab_icon(&mut self, index: usize, center: (f64, f64), scale: f64) -> Result<()> {
+        self.canvas.icon(
+            (self.icons, 20 + u32::try_from(index)?),
+            center,
+            (scale, 0.0, WHITE),
+        );
+        Ok(())
     }
 
     fn draw_tab_slot(
@@ -3206,11 +3358,7 @@ impl Ui<'_> {
             ui.canvas.fill(rect, 8.0, border);
             ui.canvas
                 .fill([rect[0] + 1.0, rect[1] + 1.0, rw - 2.0, rh - 2.0], 7.0, bg);
-            ui.canvas.icon(
-                (ui.icons, 20 + u32::try_from(i)?),
-                (344.5, ry),
-                (0.89, 0.0, WHITE),
-            );
+            ui.tab_icon(i, (344.5, ry), 0.89)?;
             ui.canvas.menu_text(
                 &ui.locale.get(labels[i]),
                 (359.0, ry, width - 172.0),
@@ -3220,7 +3368,7 @@ impl Ui<'_> {
             if i == 0 {
                 ui.canvas.target.opacity *= 0.45;
             }
-            ui.switch(labels[i], 301.0, ry, checked);
+            ui.switch(labels[i], 301.0, ry, checked)?;
             ui.canvas.target.opacity = opacity;
             if i != 0 {
                 let toggle_w = (ui.control_right - 58.0 - 270.0).max(62.0);
@@ -3422,7 +3570,7 @@ impl Ui<'_> {
                     Some(rgb) == color(hex)
                 };
                 let key = format!("swatch.{row}.{index}");
-                let (hover, press, focused, check_t) =
+                let (hover, press, focused, check_t, button) =
                     ui.feedback
                         .swatch(&key, (x, y + ui.canvas.target.origin.1), selected);
                 let opacity = ui.canvas.target.opacity;
@@ -3433,13 +3581,18 @@ impl Ui<'_> {
                 };
                 if feedback_alpha > 0.0 {
                     ui.canvas.target.opacity = opacity * feedback_alpha;
-                    ui.canvas
-                        .fill([x - 20.0, y - 20.0, 40.0, 40.0], 20.0, WHITE);
+                    ui.canvas.fill(
+                        button.rect([x - 20.0, y - 20.0, 40.0, 40.0]),
+                        button.radius(20.0),
+                        WHITE,
+                    );
                 }
-                let scale = 1.0 - press * 0.06;
-                let r = 13.0 * scale;
+                let hit = [x - 20.0, y - 20.0, 40.0, 40.0];
+                let swatch = button.rect([x - 13.0, y - 13.0, 26.0, 26.0]);
+                let (x, y) = button.point((x, y));
+                let scale = button.scale;
                 ui.canvas.target.opacity = opacity * (1.0 - 0.25 * press);
-                ui.canvas.fill([x - r, y - r, 2.0 * r, 2.0 * r], r, rgb);
+                ui.canvas.fill(swatch, button.radius(13.0), rgb);
                 if check_t > 0.0 {
                     let ink = if rgb == [0; 3] { WHITE } else { INK };
                     let cs = scale * (0.6 + 0.4 * check_t);
@@ -3455,8 +3608,7 @@ impl Ui<'_> {
                     );
                 }
                 ui.canvas.target.opacity = opacity;
-                ui.hits
-                    .push(([x - 20.0, y - 20.0, 40.0, 40.0], Action::Swatch(row, index)));
+                ui.hits.push((hit, Action::Swatch(row, index)));
                 Ok(())
             })?;
         }
@@ -3549,7 +3701,7 @@ impl Ui<'_> {
         y: f64,
         hints: &[String],
     ) -> Result<()> {
-        let (min, max, step) = slider.range();
+        let (min, max, _) = slider.range();
         let value = slider.read(&self.editor.data);
         let unit = match slider {
             Slider::Glass(field) => field.unit(),
@@ -3568,6 +3720,13 @@ impl Ui<'_> {
         self.text(key, x + 2.0, y + 11.0, 722.0 - x, 14.0, TEXT)?;
         let label = if slider == Slider::Glass(GlassField::TargetFps) && value == 0 {
             self.locale.get("settings.fps.auto")
+        } else if matches!(slider, Slider::Glass(field) if field != GlassField::BevelMode && (min, max) == (0, 1))
+        {
+            self.locale.get(if value == 0 {
+                "network.off"
+            } else {
+                "network.on"
+            })
         } else if matches!(slider, Slider::IdleDelay | Slider::NotificationDuration) {
             format!("{}{unit}", f64::from(value) / 1000.0)
         } else if slider == Slider::AiSpeed {
@@ -3600,93 +3759,46 @@ impl Ui<'_> {
             (x + w * 0.5, top + 18.0 + self.canvas.target.origin.1),
             (slider, raw_progress, onscreen),
         );
-        let (sw, sh) = (w * pose.scale_x, 36.0 * pose.scale_y);
+        let sw = w * pose.scale_x;
         let sx = x + pose.anchor_x * (w - sw);
-        let sy = top + (36.0 - sh) * 0.5;
-        let track = [sx, sy, sw, sh];
-        let radius = 10.0 * pose.scale_y;
-        let track_bg = if pose.focused { [39; 3] } else { [29; 3] };
-        let opacity = self.canvas.target.opacity;
-        self.canvas.fill(track, radius, track_bg);
-        let fill_bg = tint(track_bg, self.accent, 0.10);
-        let fill_w = (sw - 2.0).max(0.0) * pose.progress;
-        if fill_w > 0.0 {
-            self.canvas.fill(
-                [sx + 1.0, sy + 1.0, fill_w, (sh - 2.0).max(0.0)],
-                (radius - 1.0).max(0.0),
-                fill_bg,
-            );
-        }
-        if pose.hover > 0.0 {
-            self.canvas.target.opacity = opacity * pose.hover * (10.0 / 255.0);
-            self.canvas.fill(
-                [sx + 1.0, sy + 1.0, (sw - 2.0).max(0.0), (sh - 2.0).max(0.0)],
-                (radius - 1.0).max(0.0),
-                WHITE,
-            );
-            self.canvas.target.opacity = opacity;
-        }
-        let count = vnotch_core::foundation::controls::elastic_slider_compute_metrics(
-            f64::from(value),
-            f64::from(min),
-            f64::from(max),
-            f64::from(step),
-        )
-        .tick_count;
-        let pad = 10.0 * pose.scale_x;
-        let usable = (sw - 2.0 * pad).max(0.0);
-        for n in 0..=count {
-            let frac = f64::from(n) / f64::from(count);
-            let tx = sx + pad + usable * frac;
-            let major = n % 5 == 0;
-            let active = frac <= pose.progress + 0.001;
-            let h = (if major { 14.0 } else { 7.0 }) * pose.scale_y;
-            let tick_ink = match (major, active) {
-                (true, true) => [115; 3],
-                (true, false) => [72; 3],
-                (false, true) => [82; 3],
-                (false, false) => [54; 3],
-            };
-            self.canvas
-                .fill([tx, sy + sh * 0.5 - h * 0.5, 1.0, h], 0.5, tick_ink);
-        }
-        let thumb_x = sx + pad + usable * pose.progress;
-        let mid_y = sy + sh * 0.5;
-        let ind_w = 3.0 * pose.ind_sx;
-        let ind_h = 18.0 * pose.ind_sy * pose.scale_y;
-        let glow_alpha = if pose.hover > 0.0 || pose.dragging {
-            0.14 + 0.14 * pose.hover
-        } else {
-            0.09
-        };
-        let glow_radius = if pose.hover > 0.0 || pose.dragging {
-            8.0 * pose.ind_sx
-        } else {
-            6.0
-        };
-        self.canvas.target.opacity = opacity * glow_alpha;
-        self.canvas
-            .radial_glow((thumb_x, mid_y), glow_radius, WHITE);
-        self.canvas.target.opacity = opacity;
-        let ind_ink = tint(
-            [217; 3],
-            self.strong,
-            if pose.dragging {
-                1.0
-            } else {
-                0.55 + 0.45 * pose.hover
-            },
-        );
+        let cy = top + 18.0;
+        let track_height = 6.0 * pose.scale_y;
+        let track = [sx + 7.0, cy - track_height * 0.5, sw - 14.0, track_height];
         self.canvas.fill(
-            [thumb_x - ind_w * 0.5, mid_y - ind_h * 0.5, ind_w, ind_h],
-            ind_w * 0.5,
-            ind_ink,
+            track,
+            track_height * 0.5,
+            tint(self.card_fill, WHITE, 0.18 + 0.05 * pose.hover),
         );
-        self.canvas.target.opacity = opacity * (30.0 / 255.0);
-        self.canvas.rounded_ring(track, radius, (1.0, WHITE));
-        self.canvas.target.opacity = opacity;
-        self.hits
-            .push(([x + 10.0, top, w - 20.0, 36.0], Action::Slider(slider)));
+        let travel = (sw - 37.0).max(0.0);
+        let offset = travel * pose.progress;
+        let cx = sx + 18.5 + offset;
+        let near = offset.min(travel - offset);
+        let correction = 11.5 * (1.0 - near / 17.4).clamp(0.0, 1.0).powi(2);
+        let end = if pose.progress < 0.5 {
+            cx - correction
+        } else {
+            cx + correction
+        };
+        let fill = (end - track[0]).clamp(0.0, track[2]);
+        if fill > 0.0 {
+            self.canvas.fill(
+                [track[0], track[1], fill, track_height],
+                track_height * 0.5,
+                self.accent,
+            );
+        }
+        let width = 37.0 + 20.8 * pose.lift;
+        let height = (24.0 + 13.0 * pose.lift) * pose.scale_y;
+        let knob = [cx - width * 0.5, cy - height * 0.5, width, height];
+        if pose.focused && !pose.dragging {
+            self.canvas.rounded_ring(
+                [knob[0] - 2.0, knob[1] - 2.0, width + 4.0, height + 4.0],
+                height * 0.5 + 2.0,
+                (1.0, TEXT),
+            );
+        }
+        self.glass_thumb(knob, pose.lift)?;
+        self.hits.push(([x, top, w, 36.0], Action::Slider(slider)));
         Ok(())
     }
 
@@ -3707,7 +3819,7 @@ impl Ui<'_> {
         for (x, step) in [(753.0, -1), (789.0, 1)] {
             let rect = [x - 15.0, y - 15.0, 30.0, 30.0];
             let target = source.checked_add_signed(step).filter(|&i| i < count);
-            let (hover, press, focused) = if let Some(target) = target {
+            let (hover, press, focused, transform) = if let Some(target) = target {
                 self.hits.push((
                     rect,
                     Action::Move {
@@ -3721,21 +3833,16 @@ impl Ui<'_> {
                     .compact_button(&key, (x, y + self.canvas.target.origin.1))
             } else {
                 self.canvas.target.opacity = opacity * 0.35;
-                (0.0, 0.0, false)
+                (0.0, 0.0, false, crate::motion::ButtonTransform::default())
             };
-            let scale = 1.0 - press * 0.07;
-            let size = 30.0 * scale;
-            let bounds = [x - size * 0.5, y - size * 0.5, size, size];
+            let scale = transform.scale;
+            let bounds = transform.rect([x - 15.0, y - 15.0, 30.0, 30.0]);
+            let radius = transform.radius(8.0);
+            let (x, y) = transform.point((x, y));
             let bg = if focused { [36; 3] } else { [22; 3] };
-            let cur_opacity = self.canvas.target.opacity;
-            self.canvas.fill(bounds, 8.0 * scale, bg);
-            if hover > 0.0 {
-                self.canvas.target.opacity = cur_opacity * hover * (18.0 / 255.0);
-                self.canvas.fill(bounds, 8.0 * scale, WHITE);
-                self.canvas.target.opacity = cur_opacity;
-            }
+            let face = tint(bg, WHITE, hover * (18.0 / 255.0));
             self.canvas
-                .rounded_ring(bounds, 8.0 * scale, (1.0, [42; 3]));
+                .glass_pill(bounds, radius, (face, 0.65 + 0.35 * press));
             let ink = tint([216, 222, 229], WHITE, hover.max(f64::from(focused)));
             if list == List::Subtitles {
                 let sign = if step < 0 { -1.0 } else { 1.0 };
@@ -3779,7 +3886,7 @@ impl Ui<'_> {
             }
             let (label, field) = CONTROL_FLAGS[i];
             ui.text(label, 295.0, ry + 1.8, 360.0, 14.0, TEXT)?;
-            ui.switch(label, 700.2, ry, (field.read)(d));
+            ui.switch(label, 697.0, ry, (field.read)(d))?;
             ui.hits
                 .push(([295.0, ry - 18.0, 432.0, 36.0], Action::Toggle(field.write)));
             ui.canvas.fill([255.0, ry - 15.0, 34.0, 30.0], 6.0, [20; 3]);
@@ -3957,7 +4064,7 @@ impl Ui<'_> {
             self.component(y - 18.0, 36.0, |ui| {
                 ui.canvas
                     .left(name, (282.0, y + 2.0, 430.0), (14.0, TEXT))?;
-                ui.switch(name, 779.2, y, checked);
+                ui.switch(name, 775.2, y, checked)?;
                 if d.enable_ai_usage_monitoring {
                     ui.hits
                         .push(([282.0, y - 18.0, 523.0, 36.0], Action::Toggle(field.write)));
@@ -4187,8 +4294,8 @@ impl Ui<'_> {
     fn usage_flag(&mut self, key: &str, field: Flag, x: f64, y: f64) -> Result<()> {
         self.component(y - 18.0, 36.0, |ui| {
             let right = ui.control_right;
-            ui.text(key, x, y + 1.8, right - x - 64.0, 14.0, TEXT)?;
-            ui.switch(key, right - 26.0, y, (field.read)(&ui.editor.data));
+            ui.text(key, x, y + 1.8, right - x - 80.0, 14.0, TEXT)?;
+            ui.switch(key, right - 30.0, y, (field.read)(&ui.editor.data))?;
             ui.hits
                 .push(([x, y - 18.0, right - x, 36.0], Action::Toggle(field.write)));
             Ok(())
@@ -4204,6 +4311,29 @@ impl Ui<'_> {
         mut y: f64,
     ) -> Result<f64> {
         let width = self.control_right - x;
+        let names = labels.map(|key| {
+            if key.starts_with("aiUsage.") {
+                self.locale.get(key)
+            } else {
+                key.to_owned()
+            }
+        });
+        let mut fits = true;
+        for name in &names {
+            fits &= self.canvas.font.label(name, 12.8)?.advance / self.canvas.target.scale + 12.0
+                <= width * 0.5;
+        }
+        if fits {
+            self.text(title, x, y, width, 15.5, TEXT)?;
+            let inverted = title == "aiUsage.palette";
+            let selected = usize::from((field.read)(&self.editor.data) != inverted);
+            self.component(y + 16.0, 44.0, |ui| {
+                ui.segmented(title, [x, y + 16.0, width, 44.0], &names, selected, |i| {
+                    Action::Choose(field.write, (i == 1) != inverted)
+                })
+            })?;
+            return Ok(y + 86.0);
+        }
         let title_y = y;
         self.text(title, x, y, width, 14.0, TEXT)?;
         y += 16.0;
@@ -4222,7 +4352,7 @@ impl Ui<'_> {
             self.component(y, h, |ui| {
                 let cy = y + h / 2.0;
                 let choice_key = format!("choice.{title}.{i}");
-                let (hover, press, focused, sel) = ui.feedback.choice(
+                let (hover, _, focused, sel, button) = ui.feedback.choice(
                     &choice_key,
                     (
                         x + 28.0 + (width - 28.0) * 0.5,
@@ -4233,7 +4363,11 @@ impl Ui<'_> {
                 let opacity = ui.canvas.target.opacity;
                 if hover > 0.0 {
                     ui.canvas.target.opacity = opacity * hover * (10.0 / 255.0);
-                    ui.canvas.fill([x + 22.0, y, width - 22.0, h], 8.0, WHITE);
+                    ui.canvas.fill(
+                        button.rect([x + 22.0, y, width - 22.0, h]),
+                        button.radius(8.0),
+                        WHITE,
+                    );
                     ui.canvas.target.opacity = opacity;
                 }
                 let idle_ring = tint(
@@ -4242,13 +4376,23 @@ impl Ui<'_> {
                     f64::from(focused),
                 );
                 let ring = tint(idle_ring, ui.strong, sel);
-                ui.canvas.fill([x + 29.0, cy - 8.0, 16.0, 16.0], 8.0, ring);
-                ui.canvas
-                    .fill([x + 30.5, cy - 6.5, 13.0, 13.0], 6.5, [8; 3]);
+                ui.canvas.fill(
+                    button.rect([x + 29.0, cy - 8.0, 16.0, 16.0]),
+                    button.radius(8.0),
+                    ring,
+                );
+                ui.canvas.fill(
+                    button.rect([x + 30.5, cy - 6.5, 13.0, 13.0]),
+                    button.radius(6.5),
+                    [8; 3],
+                );
                 if sel > 0.0 {
-                    let r = 4.0 * sel * (1.0 - 0.06 * press);
-                    ui.canvas
-                        .fill([x + 37.0 - r, cy - r, 2.0 * r, 2.0 * r], r, ui.strong);
+                    let r = 4.0 * sel;
+                    ui.canvas.fill(
+                        button.rect([x + 37.0 - r, cy - r, 2.0 * r, 2.0 * r]),
+                        button.radius(r),
+                        ui.strong,
+                    );
                 }
                 let ink = tint(TEXT, [216, 222, 229], hover);
                 let mut line_y = y + 15.0;

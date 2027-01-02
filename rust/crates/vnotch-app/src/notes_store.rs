@@ -20,7 +20,8 @@ mod tests {
         book.groups.push("Bí mật".into());
         book.notes.push(Note {
             group: Some(0),
-            text: "Private title\nNội dung".into(),
+            title: "Private title".into(),
+            text: "Nội dung".into(),
             modified: 123,
             reminder: Some(345),
         });
@@ -34,14 +35,27 @@ mod tests {
             );
         }
         assert!(stale.save(&Book::default()).is_err());
-        let (_, reopened) = Disk::open(path.clone())?;
+        assert!(stale.retry(&Book::default()).is_ok());
+        assert_eq!(Disk::open(dir.join("notes-conflict.dat"))?.1.notes.len(), 1);
+        stale.save(&book)?;
+        book.notes[0].title.clear();
+        stale.save(&book)?;
+        let legacy = std::fs::read(&path)?;
+        "Private title".clone_into(&mut book.notes[0].title);
+        stale.save(&book)?;
+        assert_eq!(std::fs::read(dir.join("notes-legacy.dat"))?, legacy);
+        std::fs::remove_file(dir.join("notes-legacy.dat"))?;
+        let (mut disk, reopened) = Disk::open(path.clone())?;
+        assert_eq!(reopened.notes[0].title, book.notes[0].title);
         assert_eq!(reopened.notes[0].text, book.notes[0].text);
         assert_eq!(reopened.notes[0].reminder, Some(345));
         assert_eq!(reopened.groups, book.groups);
         std::fs::write(&path, &sealed[..sealed.len() / 2])?;
         assert!(Disk::open(path.clone()).is_err());
         assert!(disk.save(&book).is_err());
+        assert!(disk.retry(&book).is_err());
         assert_eq!(std::fs::read(&path)?, sealed[..sealed.len() / 2]);
+        std::fs::remove_file(dir.join("notes-conflict.dat"))?;
         std::fs::remove_file(path)?;
         std::fs::remove_dir(dir)?;
         Ok(())
@@ -64,6 +78,8 @@ const MAX_FILE: u64 = 12 * 1024 * 1024;
 struct Disk {
     path: PathBuf,
     previous: Option<Vec<u8>>,
+    conflict: Option<Option<Vec<u8>>>,
+    legacy: bool,
 }
 
 impl Disk {
@@ -86,30 +102,92 @@ impl Disk {
 
     fn open(path: PathBuf) -> crate::Result<(Self, Book)> {
         let previous = Self::read(&path)?;
+        let mut legacy = false;
         let book = if let Some(bytes) = &previous {
             let clear =
                 Zeroizing::new(Win32SecretProtector.unprotect_with_entropy(bytes, ENTROPY)?);
             let book: Book = serde_json::from_slice(&clear).map_err(|_| "invalid notes data")?;
             book.validate()?;
+            legacy = !book.notes.is_empty() && book.notes.iter().all(|note| note.title.is_empty());
             book
         } else {
             Book::default()
         };
-        Ok((Self { path, previous }, book))
+        Ok((
+            Self {
+                path,
+                previous,
+                conflict: None,
+                legacy,
+            },
+            book,
+        ))
     }
 
     fn save(&mut self, book: &Book) -> crate::Result<()> {
+        self.write(book, false)
+    }
+
+    fn retry(&mut self, book: &Book) -> crate::Result<()> {
+        self.write(book, true)
+    }
+
+    fn backup(&self, kind: &str, bytes: &[u8]) -> crate::Result<()> {
+        let mut path = self.path.with_file_name(format!("notes-{kind}.dat"));
+        if path.try_exists()? {
+            if Self::read(&path)?.as_deref() == Some(bytes) {
+                return Ok(());
+            }
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos();
+            path = self
+                .path
+                .with_file_name(format!("notes-{kind}-{stamp}.dat"));
+            if path.try_exists()? {
+                return Err("notes backup already exists".into());
+            }
+        }
+        atomic_write_checked(&path, bytes)?;
+        Ok(())
+    }
+
+    fn seal(book: &Book) -> crate::Result<Vec<u8>> {
         book.validate()?;
         let clear = Zeroizing::new(serde_json::to_vec(book)?);
         let sealed = Win32SecretProtector.protect_with_entropy(&clear, ENTROPY)?;
         if sealed.is_empty() || u64::try_from(sealed.len())? > MAX_FILE {
             return Err("invalid encrypted notes size".into());
         }
+        Ok(sealed)
+    }
+
+    fn write(&mut self, book: &Book, retry: bool) -> crate::Result<()> {
+        let sealed = Self::seal(book)?;
         let _guard = Win32CrossProcessLock.acquire(r"Local\VNotch.Notes.Write", 2500)?;
-        if Self::read(&self.path)? != self.previous {
-            return Err("notes changed outside this session".into());
+        let current = Self::read(&self.path)?;
+        let has_titles = book.notes.iter().any(|note| !note.title.is_empty());
+        if current != self.previous {
+            if !retry || self.conflict.as_ref() != Some(&current) {
+                self.conflict = Some(current);
+                return Err("notes changed outside this session".into());
+            }
+            if let Some(bytes) = current {
+                let (external, _) = Self::open(self.path.clone())?;
+                if external.previous.as_ref() != Some(&bytes) {
+                    return Err("notes changed during retry".into());
+                }
+                self.backup("conflict", &bytes)?;
+            }
+        } else if self.legacy
+            && has_titles
+            && let Some(bytes) = &self.previous
+        {
+            self.backup("legacy", bytes)?;
         }
         atomic_write_checked(&self.path, &sealed)?;
+        self.legacy = !has_titles && !book.notes.is_empty();
+        self.conflict = None;
         self.previous = Some(sealed);
         Ok(())
     }
@@ -118,11 +196,12 @@ impl Disk {
 pub enum Reply {
     Opened(Book),
     Saved,
+    Conflict,
     Failed,
 }
 
 pub struct Store {
-    send: Option<Sender<Book>>,
+    send: Option<Sender<(Book, bool)>>,
     pub replies: Receiver<Reply>,
     worker: Option<JoinHandle<()>>,
 }
@@ -144,17 +223,37 @@ impl Store {
             if replies.send(Reply::Opened(book)).is_err() {
                 return;
             }
-            for snapshot in requests {
-                let reply = match disk.save(&snapshot) {
-                    Ok(()) => Reply::Saved,
+            let mut unsaved = None;
+            for (snapshot, retry) in requests {
+                let result = if retry {
+                    disk.retry(&snapshot)
+                } else {
+                    disk.save(&snapshot)
+                };
+                let reply = match result {
+                    Ok(()) => {
+                        unsaved = None;
+                        Reply::Saved
+                    }
                     Err(error) => {
                         crate::media::report(format_args!("Save notes: {error}"));
-                        Reply::Failed
+                        unsaved = Some(snapshot);
+                        if disk.conflict.is_some() {
+                            Reply::Conflict
+                        } else {
+                            Reply::Failed
+                        }
                     }
                 };
                 if replies.send(reply).is_err() {
                     break;
                 }
+            }
+            if let Some(book) = unsaved
+                && let Err(error) =
+                    Disk::seal(&book).and_then(|bytes| disk.backup("recovery", &bytes))
+            {
+                crate::media::report(format_args!("Recover notes at shutdown: {error}"));
             }
         })?;
         Ok(Self {
@@ -164,17 +263,17 @@ impl Store {
         })
     }
 
-    pub fn save(&self, book: &Book) -> bool {
+    pub fn save(&self, book: &Book, retry: bool) -> bool {
         self.send
             .as_ref()
-            .is_some_and(|send| send.try_send(book.clone()).is_ok())
+            .is_some_and(|send| send.try_send((book.clone(), retry)).is_ok())
     }
 
     pub fn finish(&mut self, book: &Book) {
         if self
             .send
             .as_ref()
-            .is_none_or(|send| send.send(book.clone()).is_err())
+            .is_none_or(|send| send.send((book.clone(), false)).is_err())
         {
             crate::media::report(format_args!("Notes worker unavailable at shutdown"));
         }

@@ -130,7 +130,7 @@ impl RenderScratch {
         }
     }
 
-    fn blur_handoff_patch(
+    pub(super) fn blur_patch(
         &mut self,
         (surface, viewport): (&mut RgbaImage, Viewport),
         clip: Clip,
@@ -164,7 +164,7 @@ impl RenderScratch {
     ) {
         let left = (f64::from(WIDTH) - frame.width) * 0.5;
         let clip = viewport.clip(left, top, (frame.width, frame.height));
-        self.blur_handoff_patch((surface, viewport), clip, blur_dip);
+        self.blur_patch((surface, viewport), clip, blur_dip);
         let gain = alpha.clamp(0.0, 1.0);
         if (gain - 1.0).abs() <= 1e-4 {
             return;
@@ -172,7 +172,7 @@ impl RenderScratch {
         for y in clip.top..clip.bottom {
             for x in clip.left..clip.right {
                 let px = surface.get_pixel_mut(x, y);
-                for c in &mut px.0[..3] {
+                for c in &mut px.0 {
                     *c = byte(f64::from(*c) * gain);
                 }
             }

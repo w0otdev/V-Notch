@@ -9,9 +9,9 @@ use super::{
 use crate::settings_editor::{Action, List, Section};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, TranslateMessage, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DEVICECHANGE,
-    WM_DISPLAYCHANGE, WM_EXITSIZEMOVE, WM_IME_CHAR, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
-    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_RBUTTONUP, WM_SETFOCUS, WM_SETTINGCHANGE, WM_TIMER,
+    WM_DISPLAYCHANGE, WM_EXITSIZEMOVE, WM_HOTKEY, WM_IME_CHAR, WM_IME_ENDCOMPOSITION,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETFOCUS, WM_SETTINGCHANGE, WM_TIMER,
 };
 
 fn is_blocked_while_closing(message: u32) -> bool {
@@ -63,7 +63,14 @@ impl DialogEvents<'_> {
         (tooltip, inspector_reduced): (Option<&mut super::super::Tooltip>, bool),
     ) -> Result<Effect> {
         let before = self.input.motion_state();
+        if self.input.ui.surface.renderer.text_menu().is_some()
+            && let Some(effect) = self.text_menu_event(msg)?
+        {
+            self.input.prime_nav_clock(before, now);
+            return Ok(effect);
+        }
         let was_usage = self.input.editor.section == Section::AiUsage;
+        let canceled_recording = self.cancel_recording(msg.message);
         let effect = self.event(msg, store, view)?;
         if !was_usage && self.input.editor.section == Section::AiUsage && tooltip.is_some() {
             self.input.seed_usage(view);
@@ -76,12 +83,104 @@ impl DialogEvents<'_> {
         self.input.pointer_input().nav_input(msg, view)?;
         let controls_changed = self.input.pointer_input().control_input(msg)?;
         let badge_changed = self.input.hover_feedback((msg, now), store, tooltip);
-        if (self.input.pointer_input().update_icon_input(msg)? || controls_changed || badge_changed)
+        if (self.input.pointer_input().update_icon_input(msg)?
+            || controls_changed
+            || badge_changed
+            || canceled_recording)
             && matches!(effect, Effect::None)
         {
             self.painter().paint(false)?;
         }
         Ok(effect)
+    }
+
+    fn text_menu_event(&mut self, msg: &MSG) -> Result<Option<Effect>> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDBLCLK, WM_SYSKEYDOWN};
+        let point = self.prepare_input(msg);
+        let renderer = &mut self.input.ui.surface.renderer;
+        if msg.message == WM_LBUTTONUP {
+            renderer.set_shadow_hold(false);
+        }
+        let reduced = renderer.reduced_motion;
+        let Some(menu) = renderer.text_menu() else {
+            return Ok(None);
+        };
+        let command = match msg.message {
+            WM_MOUSEMOVE | super::super::WM_MOUSELEAVE => {
+                let pos = if msg.message == WM_MOUSEMOVE {
+                    point
+                } else {
+                    (-1., -1.)
+                };
+                return Ok(Some(if menu.hover(pos) {
+                    Effect::Paint
+                } else {
+                    Effect::None
+                }));
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                menu.hover(point);
+                menu.pressed = menu.hit(point);
+                if menu.contains(point) {
+                    return Ok(Some(Effect::Paint));
+                }
+                None
+            }
+            WM_LBUTTONUP | WM_RBUTTONUP => {
+                menu.hover(point);
+                let hit = menu.hit(point);
+                if hit.is_none() && menu.contains(point) {
+                    menu.pressed = None;
+                    return Ok(Some(Effect::Paint));
+                }
+                if msg.message == WM_RBUTTONUP || hit == menu.pressed {
+                    menu.command()
+                } else {
+                    None
+                }
+            }
+            WM_KEYDOWN => match u16::try_from(msg.wParam)? {
+                VK_UP | VK_DOWN => {
+                    menu.step(msg.wParam == usize::from(VK_UP));
+                    return Ok(Some(Effect::Paint));
+                }
+                VK_ESCAPE => None,
+                VK_RETURN => menu.command(),
+                _ => return Ok(Some(Effect::None)),
+            },
+            WM_CHAR | WM_IME_CHAR | WM_CONTEXTMENU => return Ok(Some(Effect::None)),
+            WM_MOUSEWHEEL => None,
+            WM_SYSKEYDOWN | WM_KILLFOCUS | IME_RESET | CANCEL | WM_CLOSE | REPOSITION => {
+                menu.close(reduced);
+                return Ok(None);
+            }
+            _ => return Ok(None),
+        };
+        menu.close(reduced);
+        if let Some(id) = command {
+            let effect = self.input.text().run_text_menu_command(id)?;
+            if !matches!(effect, Effect::None) {
+                return Ok(Some(effect));
+            }
+        }
+        Ok(Some(Effect::Paint))
+    }
+
+    fn cancel_recording(&mut self, message: u32) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::WM_LBUTTONDBLCLK;
+        matches!(
+            message,
+            WM_LBUTTONDOWN
+                | WM_LBUTTONDBLCLK
+                | WM_MOUSEWHEEL
+                | WM_CONTEXTMENU
+                | WM_RBUTTONUP
+                | WM_CLOSE
+                | CANCEL
+        ) && self.input.editor.input.recording.take().is_some()
     }
 
     pub(super) fn event(
@@ -219,6 +318,12 @@ impl DialogEvents<'_> {
             {
                 Ok(self.move_lyrics_provider(source))
             }
+            WM_HOTKEY
+                if self.input.editor.input.recording.is_some()
+                    && let Ok(packed) = u32::try_from(msg.lParam) =>
+            {
+                Ok(Effect::RecordHotkey(packed & 0xffff, packed >> 16))
+            }
             WM_KEYDOWN | WM_SYSKEYDOWN => self.keys().key_event(msg, store),
             WM_CHAR => self.keys().character_event(msg),
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
@@ -283,6 +388,7 @@ impl DialogEvents<'_> {
                     | WM_RBUTTONUP
                     | WM_CONTEXTMENU
                     | WM_KEYDOWN
+                    | WM_HOTKEY
                     | WM_SYSKEYDOWN
                     | WM_CHAR
                     | WM_MOUSEWHEEL

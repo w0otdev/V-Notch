@@ -402,6 +402,7 @@ enum Effect {
     RemoveModel,
     CustomSelectionReset,
     ModelChanged,
+    RecordHotkey(u32, u32),
     Dropdown,
     Paint,
     Preview,
@@ -667,7 +668,7 @@ impl Dialog {
     fn new(
         owner: HWND,
         view: &super::MainView,
-        (section, hotkey_error): (Section, Option<&'static str>),
+        (section, hotkey_errors): (Section, Option<crate::tray_hotkey::Errors>),
         probe: bool,
     ) -> Result<Self> {
         let data = &view.settings;
@@ -699,7 +700,7 @@ impl Dialog {
         SETTINGS_CURSOR.set(CursorKind::Arrow);
         dialog
             .session()
-            .finish_open(work, view, (section, hotkey_error))?;
+            .finish_open(work, view, (section, hotkey_errors))?;
         Ok(dialog)
     }
 }
@@ -754,10 +755,10 @@ impl DialogSession<'_> {
         &mut self,
         work: RECT,
         view: &super::MainView,
-        (section, hotkey_error): (Section, Option<&'static str>),
+        (section, hotkey_errors): (Section, Option<crate::tray_hotkey::Errors>),
     ) -> Result<()> {
         let data = &view.settings;
-        self.input.editor.notices.hotkey_error = hotkey_error;
+        self.input.editor.notices.hotkeys.errors = hotkey_errors.unwrap_or_default();
         if data.invisible_mode {
             super::apply_visibility(self.input.hwnd, true);
         }

@@ -1,14 +1,17 @@
-//! Native D3D11 lens. The same shader registers are packed in
-//! LiquidGlassController.ProcessDesktopGpuFrame for the WPF presenter.
+//! DXGI and WGC capture feeding liquid-rust on DX12.
 use super::interaction::LensInput;
 use super::{Plan, Plate, blur_sigma};
 use crate::Result;
 use parking_lot::Mutex;
-use std::sync::{Arc, Weak};
+#[cfg(test)]
+use std::sync::Arc;
+use std::sync::Weak;
 use std::time::{Duration, Instant};
 use vnotch_core::glass::{UiBatchBuilder, UiBatchStats, compute_rim_width};
 use vnotch_core::settings::LiquidGlassConfig;
-use vnotch_rust::sys::m12::gpu_glass::{GpuFrame, GpuGlass};
+use vnotch_rust::sys::m12::gpu_glass::{
+    CompositionFrame, GpuFrame, GpuGlass, LensGeometry, LiquidLens, WindowFrameWake,
+};
 use vnotch_rust::sys::m12::gpu_ui_batch::{GpuDriverKind, GpuUiBatchRenderer, GpuUiDrawReport};
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_UNSUPPORTED;
 
@@ -16,7 +19,7 @@ use windows::Win32::Graphics::Dxgi::DXGI_ERROR_UNSUPPORTED;
     clippy::cast_possible_truncation,
     reason = "D3D11 constant buffers use finite float32 values"
 )]
-pub(super) fn scalar(value: f64) -> f32 {
+pub(crate) fn scalar(value: f64) -> f32 {
     let value = value as f32;
     if value.is_finite() { value } else { 0.0 }
 }
@@ -49,19 +52,22 @@ pub(crate) fn shader_frame(plan: &Plan, config: &LiquidGlassConfig, input: LensI
     let mut lens = constants.map(|v| [scalar(v), 0.0, 0.0, 0.0]);
     lens[2][1] = scalar(f64::from(plan.bleed));
     lens[3][1] = scalar(compute_rim_width(config.z_radius, scale, half));
+    lens[15][3] = scalar(config.glow_weight.clamp(-1.0, 1.0));
+    lens[17][1] = scalar(config.glow_edge0);
+    lens[17][2] = scalar(1.0 / (config.glow_edge0 - config.glow_edge1).max(0.001));
     GpuFrame {
         x,
         y,
         width,
         height,
-        blur: scalar(blur_sigma(plan.blur(config), scale)),
+        blur: scalar(blur_sigma(config.blur_amount, scale)),
         // The worker already deduplicated the request, including material-only changes.
         refract: 1 | 2,
         lens,
     }
 }
 
-fn source_as_le_bytes(source: &[u32]) -> &[u8] {
+pub(super) fn source_as_le_bytes(source: &[u32]) -> &[u8] {
     const { assert!(cfg!(target_endian = "little")) };
     let byte_len = source.len().saturating_mul(std::mem::size_of::<u32>());
     // SAFETY: `source` is a valid slice of `u32` on little-endian Windows, `u8` has
@@ -73,17 +79,19 @@ const E_PENDING_HR: i32 = -2_147_483_638;
 
 pub(super) enum CaptureOutcome {
     Ready(Readback),
-    Unchanged,
+    Unchanged(Option<WindowFrameWake>),
     Pending,
     DesktopUnsupported,
 }
 
 pub(super) struct Readback {
+    composition: Option<CompositionFrame>,
     pub(super) pixels: Vec<u8>,
     spare: Weak<Mutex<Vec<u8>>>,
 }
 
 impl Readback {
+    #[cfg(test)]
     pub(super) fn new(spare: &Arc<Mutex<Vec<u8>>>, w: i32, h: i32) -> Result<Self> {
         let len = usize::try_from(w)?
             .checked_mul(usize::try_from(h)?)
@@ -92,13 +100,18 @@ impl Readback {
         let mut pixels = std::mem::take(&mut *spare.lock());
         pixels.resize(len, 0);
         Ok(Self {
+            composition: None,
             pixels,
             spare: Arc::downgrade(spare),
         })
     }
 
     pub(super) fn into_plate(self, request: &super::worker::Request) -> Result<Plate> {
-        let mut plate = Plate::from_bgra(&request.plan, &request.lighting(), self.pixels, true)?;
+        if let Some(frame) = self.composition {
+            return Plate::from_composition(&request.plan, &request.lighting(), frame);
+        }
+        let mut plate =
+            Plate::from_rgba_bytes(&request.plan, &request.lighting(), self.pixels, true)?;
         if let Some(backdrop) = &mut plate.gpu {
             backdrop.spare = self.spare;
         }
@@ -106,29 +119,82 @@ impl Readback {
     }
 }
 
-fn validate_glass_readback(bgra: &[u8]) -> Result<()> {
+fn validate_glass_readback(rgba: &[u8]) -> Result<()> {
     // Shader alpha is lens coverage, before the user's material opacity is applied.
-    if bgra.as_chunks::<4>().0.iter().any(|px| px[3] != 0) {
+    if rgba.as_chunks::<4>().0.iter().any(|px| px[3] != 0) {
         Ok(())
     } else {
-        Err("D3D11 glass readback has no lens coverage".into())
+        Err("DX12 glass readback has no lens coverage".into())
     }
 }
 
 pub(super) struct GpuLens {
-    device: GpuGlass,
-    uploaded_len: usize,
-    spare: Arc<Mutex<Vec<u8>>>,
+    capture: GpuGlass,
+    renderer: LiquidLens,
+    composition: bool,
+}
+
+fn geometry(request: &super::worker::Request) -> Result<LensGeometry> {
+    let plan = &request.plan;
+    let (x, y, w, h) = plan.source;
+    let (width, height) = plan.output_size();
+    let pointer = request.input.pointer;
+    Ok(LensGeometry {
+        source: (u32::try_from(w)?, u32::try_from(h)?),
+        rect: [
+            scalar(plan.origin.0 - f64::from(x)),
+            scalar(plan.origin.1 - f64::from(y)),
+            scalar(plan.extent.0),
+            scalar(plan.extent.1),
+        ],
+        output: (u32::try_from(width)?, u32::try_from(height)?),
+        bleed: scalar(f64::from(plan.bleed)),
+        scale: scalar(plan.map.out_scale),
+        radii: [
+            scalar(plan.map.top_corner_radius),
+            scalar(plan.map.bottom_corner_radius),
+        ],
+        angle: scalar(
+            f64::from(request.config.advanced.light_angle.unwrap_or(0))
+                + (pointer.0 * 2. - 1.)
+                    * f64::from(request.config.advanced.light_travel.unwrap_or(18))
+                    * request.input.active,
+        ),
+        contact: (request.input.press > 0.01).then(|| [scalar(pointer.0), scalar(pointer.1)]),
+        spotlight: plan.spotlight,
+    })
 }
 
 impl GpuLens {
     pub(super) fn new(hwnd: isize) -> Result<Self> {
-        let device = GpuGlass::for_layered_window(hwnd)?;
+        let mut capture = GpuGlass::for_layered_window(hwnd)?;
+        let renderer = LiquidLens::for_capture(&mut capture)?;
         Ok(Self {
-            device,
-            uploaded_len: 0,
-            spare: Arc::default(),
+            capture,
+            renderer,
+            composition: hwnd != 0,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn enable_composition(&mut self) {
+        self.composition = true;
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.capture.reset();
+        self.renderer.reset();
+    }
+
+    pub(super) const fn is_animating(&self) -> bool {
+        self.renderer.is_animating()
+    }
+
+    pub(super) fn animate_capture(&mut self, request: &super::worker::Request) -> Result<Readback> {
+        let frame = self
+            .renderer
+            .animate_capture(geometry(request)?, &request.lighting())?;
+        self.read_frame(frame)
     }
 
     pub(super) fn render_desktop(
@@ -136,23 +202,9 @@ impl GpuLens {
         request: &super::worker::Request,
         force: bool,
     ) -> Result<CaptureOutcome> {
-        let plan = &request.plan;
-        let mut frame = shader_frame(plan, &request.config, request.input);
-        if !force {
-            frame.refract &= !2;
-        }
-        self.device.set_interval(request.interval_ms);
-        let (w, h) = plan.output_size();
-        self.uploaded_len = 0;
-        match self.device.render_desktop(&frame) {
-            0 => self.read_frame(w, h).map(CaptureOutcome::Ready),
-            1 => Ok(CaptureOutcome::Unchanged),
-            E_PENDING_HR => Ok(CaptureOutcome::Pending),
-            hr if hr == DXGI_ERROR_UNSUPPORTED.0 && self.device.capture_backend() == 0 => {
-                Ok(CaptureOutcome::DesktopUnsupported)
-            }
-            result => Err(format!("D3D11 desktop glass failed ({result:#010x})").into()),
-        }
+        let frame = self.capture_frame(request, force);
+        let status = self.capture.render_desktop(&frame);
+        self.render_capture(request, status, false)
     }
 
     pub(super) fn render_windows(
@@ -160,77 +212,102 @@ impl GpuLens {
         request: &super::worker::Request,
         force: bool,
     ) -> Result<CaptureOutcome> {
-        let plan = &request.plan;
-        let mut frame = shader_frame(plan, &request.config, request.input);
-        if !force {
-            frame.refract &= !2;
+        let frame = self.capture_frame(request, force);
+        let status = self.capture.render_windows(&frame);
+        self.render_capture(request, status, true)
+    }
+
+    fn capture_frame(&mut self, request: &super::worker::Request, force: bool) -> GpuFrame {
+        let mut frame = shader_frame(&request.plan, &request.lighting(), request.input);
+        frame.blur = 0.;
+        frame.refract = if force { 2 } else { 0 };
+        self.capture.set_interval(request.interval_ms);
+        frame
+    }
+
+    fn render_capture(
+        &mut self,
+        request: &super::worker::Request,
+        status: i32,
+        windows: bool,
+    ) -> Result<CaptureOutcome> {
+        match status {
+            0 => {}
+            1 => {
+                return Ok(CaptureOutcome::Unchanged(if windows {
+                    self.capture.window_frame_signal()
+                } else {
+                    None
+                }));
+            }
+            E_PENDING_HR => return Ok(CaptureOutcome::Pending),
+            hr if !windows
+                && hr == DXGI_ERROR_UNSUPPORTED.0
+                && self.capture.capture_backend() == 0 =>
+            {
+                return Ok(CaptureOutcome::DesktopUnsupported);
+            }
+            hr => return Err(format!("Desktop capture failed ({hr:#010x})").into()),
         }
-        self.device.set_interval(request.interval_ms);
-        let (w, h) = plan.output_size();
-        self.uploaded_len = 0;
-        match self.device.render_windows(&frame) {
-            0 => self.read_frame(w, h).map(CaptureOutcome::Ready),
-            1 => Ok(CaptureOutcome::Unchanged),
-            E_PENDING_HR => Ok(CaptureOutcome::Pending),
-            result => Err(format!("D3D11 window glass failed ({result:#010x})").into()),
+        if !self.capture.has_shared_frame() {
+            self.wait_for_capture()?;
+        }
+        let frame = self.renderer.render_capture(
+            geometry(request)?,
+            &request.lighting(),
+            &mut self.capture,
+        )?;
+        self.read_frame(frame).map(CaptureOutcome::Ready)
+    }
+
+    fn wait_for_capture(&mut self) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_millis(100);
+        loop {
+            let wait = self.capture.wait_ready(4);
+            if wait < 0 {
+                return Err(format!("Capture fence failed ({wait:#010x})").into());
+            }
+            match self.capture.completion_ready() {
+                0 => return Ok(()),
+                1 if Instant::now() < deadline => std::thread::yield_now(),
+                hr => {
+                    self.reset();
+                    return Err(format!("Backdrop readback failed ({hr:#010x})").into());
+                }
+            }
         }
     }
 
-    pub(super) fn render(
+    pub(super) fn submit(
         &mut self,
         request: &super::worker::Request,
         source: &[u32],
-        same_pixels: bool,
-    ) -> Result<Option<Readback>> {
-        let plan = &request.plan;
-        if source.len() != plan.source_pixels()? {
-            return Err("glass GPU input size does not match capture".into());
-        }
-        let mut frame = shader_frame(plan, &request.config, request.input);
-        let (w, h) = plan.output_size();
-        if same_pixels && self.uploaded_len == source.len() {
-            // The light can move while the desktop stays still. D3D verifies
-            // the uploaded texture still matches the last submitted frame.
-            frame.refract |= 4;
-        }
-        let stride = usize::try_from(frame.width)? * 4;
-        match self
-            .device
-            .render_pixels(&frame, source_as_le_bytes(source), stride)
-        {
-            0 => {}
-            1 => return Ok(None),
-            result => {
-                self.uploaded_len = 0;
-                return Err(format!("D3D11 glass submission failed ({result:#010x})").into());
-            }
-        }
-        self.uploaded_len = source.len();
-        self.read_frame(w, h).map(Some)
+        dirty: std::ops::Range<u32>,
+    ) -> Result<Readback> {
+        let g = geometry(request)?;
+        let frame = self.renderer.render_backdrop(
+            g,
+            &request.lighting(),
+            (&mut self.capture, source_as_le_bytes(source), dirty),
+        )?;
+        self.read_frame(frame)
     }
 
-    fn read_frame(&mut self, w: i32, h: i32) -> Result<Readback> {
-        let mut output = Readback::new(&self.spare, w, h)?;
-        let deadline = Instant::now() + Duration::from_millis(100);
-        loop {
-            let wait = self.device.wait_ready(4);
-            if wait < 0 {
-                return Err(format!("D3D11 glass fence failed ({wait:#010x})").into());
-            }
-            match self.device.read_bgra(w, h, &mut output.pixels) {
-                0 => {
-                    validate_glass_readback(&output.pixels)?;
-                    return Ok(output);
-                }
-                1 if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(1)),
-                1 => {
-                    self.device.reset();
-                    self.uploaded_len = 0;
-                    return Err("D3D11 glass readback timed out".into());
-                }
-                hr => return Err(format!("D3D11 glass readback failed ({hr:#010x})").into()),
-            }
+    fn read_frame(&self, frame: CompositionFrame) -> Result<Readback> {
+        if self.composition {
+            return Ok(Readback {
+                composition: Some(frame),
+                pixels: Vec::new(),
+                spare: Weak::new(),
+            });
         }
+        let pixels = frame.read_rgba()?;
+        validate_glass_readback(&pixels)?;
+        Ok(Readback {
+            composition: None,
+            pixels,
+            spare: Weak::new(),
+        })
     }
 }
 

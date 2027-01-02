@@ -35,10 +35,10 @@ mod tests {
         assert!((player.pin.sample(120.0) - middle).abs() < 1e-9);
         assert!(player.pin.sample(280.0).abs() < 1e-9);
         player.hover(Some((138.0, 122.0)), 300.0, false);
-        assert!(player.buttons[0].sample(450.0) > 0.99);
+        assert!(player.buttons[0].value(450.0) > 0.99);
         player.hover(Some((285.0, 122.0)), 450.0, false);
-        assert!(player.buttons[0].sample(650.0).abs() < 1e-9);
-        assert!(player.buttons[2].sample(650.0) > 0.99);
+        assert!(player.buttons[0].value(650.0).abs() < 1e-9);
+        assert!(player.buttons[2].value(650.0) > 0.99);
         player.update(MediaSnapshot::default());
         assert!(!player.snapshot.is_pinned);
     }
@@ -89,6 +89,21 @@ mod tests {
     }
 
     #[test]
+    fn transport_pull_follows_only_the_captured_button_and_cancels_outside() {
+        let mut player = Playback::default();
+        assert!(player.press_at((211.0, 122.0), 0.0, false));
+        assert!(player.hover(Some((285.0, 122.0)), 90.0, false));
+        let mut frame = crate::motion::Frame::default();
+        player.sample(&mut frame, 450.0, false);
+        assert!(frame.transport.offsets[1].0 > 0.0);
+        assert_eq!(frame.transport.offsets[2], (0.0, 0.0));
+        assert!(player.release_at((285.0, 122.0), 450.0, false).is_none());
+        player.sample(&mut frame, 750.0, false);
+        assert_eq!(frame.transport.offsets, [(0.0, 0.0); 3]);
+        assert!(!player.moving(750.0));
+    }
+
+    #[test]
     fn transport_press_morph_skip_and_seek_hover_settle_to_idle() {
         let mut player = Playback::default();
         player.update(MediaSnapshot {
@@ -100,7 +115,7 @@ mod tests {
         assert!(player.press_at((211.0, 122.0), 100.0, false));
         let mut frame = crate::motion::Frame::default();
         player.sample(&mut frame, 180.0, false);
-        assert!((frame.transport.scales[1] - 0.82).abs() < 0.01);
+        assert!((0.82..0.85).contains(&frame.transport.scales[1]));
         assert!(player.release_at((211.0, 122.0), 190.0, false).is_some());
         player.sample(&mut frame, 280.0, false);
         assert!(frame.transport.play_morph > 0.1 && frame.transport.play_morph < 0.9);
@@ -1262,27 +1277,27 @@ struct Fade {
     from: f64,
     target: bool,
     duration: f64,
-    exponent: i32,
+    curve: Curve,
 }
 
 impl Fade {
     fn sample(&self, now: f64) -> f64 {
         let to = f64::from(self.target);
-        if self.duration <= 0.0 {
+        if self.duration <= 0.0 || now >= self.start + self.duration {
             return to;
         }
         let t = crate::motion::progress(now - self.start, self.duration);
-        to + (self.from - to) * (1.0 - t).powi(self.exponent)
+        self.from + (to - self.from) * self.curve.sample(t)
     }
 
-    fn set(&mut self, target: bool, now: f64, (duration, exponent): (f64, i32)) -> bool {
+    fn set(&mut self, target: bool, now: f64, (duration, curve): (f64, Curve)) -> bool {
         if self.target == target {
             return false;
         }
         self.from = self.sample(now);
         self.target = target;
         self.duration = duration;
-        self.exponent = exponent;
+        self.curve = curve;
         self.start = now;
         true
     }
@@ -1732,6 +1747,7 @@ impl Default for MediaText {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TransportPose {
     pub scales: [f64; 3],
+    pub offsets: [(f64, f64); 3],
     pub play_morph: f64,
     pub play_morph_animating: bool,
     pub skip: [f64; 2],
@@ -1749,6 +1765,7 @@ impl Default for TransportPose {
     fn default() -> Self {
         Self {
             scales: [1.0; 3],
+            offsets: [(0.0, 0.0); 3],
             play_morph: 0.0,
             play_morph_animating: false,
             skip: [0.0; 2],
@@ -1910,7 +1927,7 @@ pub struct Playback {
     pub video: crate::canvas_video::Video,
     pub lyrics: crate::lyrics::Lyrics,
     pin: Fade,
-    buttons: [Fade; 3],
+    buttons: [ValueTween; 3],
     presses: [PressBounce; 3],
     play_morph: ValueTween,
     pending_play: Option<(bool, f64)>,
@@ -2025,7 +2042,7 @@ impl Playback {
             self.presses = Default::default();
             self.skip_start = [None; 2];
             for button in &mut self.buttons {
-                button.duration = 0.0;
+                *button = ValueTween::snap(button.value(f64::INFINITY), Curve::Button);
             }
             self.seek_hover.duration = 0.0;
             self.snap_seek(self.fraction());
@@ -2048,8 +2065,11 @@ impl Playback {
         } else {
             160.0
         };
-        self.pin
-            .set(pinned, animate_at.unwrap_or_default(), (duration, 3));
+        self.pin.set(
+            pinned,
+            animate_at.unwrap_or_default(),
+            (duration, Curve::CubicOut),
+        );
         self.snapshot.is_pinned = pinned;
     }
 
@@ -2078,7 +2098,12 @@ impl Playback {
             } else {
                 200.0
             };
-            changed |= button.set(active, now, (duration, 2));
+            changed |= button.set_button(f64::from(active), now, duration);
+        }
+        if let Some(index) = self.held.and_then(button_index)
+            && let Some(point) = point
+        {
+            changed |= self.presses[index].drag(point);
         }
         let seek =
             hovered == Some(TransportAction::Seek) || self.held == Some(TransportAction::Seek);
@@ -2117,7 +2142,7 @@ impl Playback {
             .iter()
             .any(|row| row.moving(now, self.text.mode));
         self.pin.moving(now)
-            || self.buttons.iter().any(|fade| fade.moving(now))
+            || self.buttons.iter().any(|button| button.animating(now))
             || self.presses.iter().any(|bounce| bounce.animating(now))
             || self.play_morph.animating(now)
             || self
@@ -2221,19 +2246,10 @@ impl Playback {
     }
 
     fn button_scales(&self, now: f64, hover: [f64; 3]) -> [f64; 3] {
-        let actions = [
-            TransportAction::Previous,
-            TransportAction::TogglePlayPause,
-            TransportAction::Next,
-        ];
-        std::array::from_fn(|i| {
-            let rest = 1.0 + 0.18 * hover[i];
-            if self.held == Some(actions[i]) && !self.presses[i].animating(now) {
-                0.86
-            } else {
-                self.presses[i].scale(now, rest)
-            }
-        })
+        if self.reduced {
+            return [1.0; 3];
+        }
+        std::array::from_fn(|i| self.presses[i].scale(now, 1.0 + 0.18 * hover[i]))
     }
 
     fn transport_pose(&self, now: f64, hover: [f64; 3]) -> TransportPose {
@@ -2243,6 +2259,7 @@ impl Playback {
         let text_animating = self.text.rows.iter().any(|row| row.moving(now, mode));
         TransportPose {
             scales: self.button_scales(now, hover),
+            offsets: self.presses.map(|press| press.offset(now)),
             play_morph: self.play_morph.value(now),
             play_morph_animating: self.play_morph.animating(now)
                 || self.pending_play.is_some_and(|(_, until)| now < until),
@@ -2398,7 +2415,7 @@ impl Playback {
             transition || self.reduced || self.lyrics.reduced,
         );
         frame.pin = self.pin.sample(now);
-        frame.button_hover = std::array::from_fn(|i| self.buttons[i].sample(now));
+        frame.button_hover = std::array::from_fn(|i| self.buttons[i].value(now));
         frame.transport = self.transport_pose(now, frame.button_hover);
     }
 
@@ -2432,7 +2449,7 @@ impl Playback {
         if self.is_seeking() {
             self.seek_hover.set(false, (self.last_now, self.reduced));
         }
-        self.held = None;
+        self.release_transport(self.last_now);
         self.seek_origin = None;
         self.set_seek_dragging(false);
         self.snap_seek(0.0);
@@ -2496,7 +2513,8 @@ impl Playback {
         }
         self.lyrics.now = self.last_now;
         self.lyrics.new_track(&self.snapshot, &snapshot);
-        self.pin.set(snapshot.is_pinned, 0.0, (0.0, 3));
+        self.pin
+            .set(snapshot.is_pinned, 0.0, (0.0, Curve::CubicOut));
         self.play_morph = ValueTween::snap(f64::from(snapshot.is_playing), Curve::QuadInOut);
         if &*self.shared_track != snapshot.track.as_str() {
             self.shared_track = share_str(snapshot.track.as_str());
@@ -2823,7 +2841,8 @@ impl Playback {
         }
         if let Some(action) = self.held {
             if let Some(index) = button_index(action) {
-                self.presses[index].trigger(now, 0.82, reduced);
+                self.presses[index].hold(now, 0.82, reduced);
+                self.presses[index].drag(point);
             } else if action == TransportAction::Seek {
                 self.seek_hover.set(true, (now, reduced));
                 self.seek_spring = prev_spring;
@@ -2881,8 +2900,16 @@ impl Playback {
         self.drag(x);
     }
 
+    fn release_transport(&mut self, now: f64) -> Option<TransportAction> {
+        let action = self.held.take()?;
+        if let Some(index) = button_index(action) {
+            self.presses[index].release(now);
+        }
+        Some(action)
+    }
+
     pub fn cancel_press(&mut self, now: f64) {
-        self.held = None;
+        self.release_transport(now);
         self.set_seek_dragging(false);
         self.seek_guard = None;
         if let Some((_, position)) = self.seek_origin.take() {
@@ -2898,7 +2925,7 @@ impl Playback {
         }
         self.seek_origin = None;
         self.set_seek_dragging(false);
-        let action = self.held.take()?;
+        let action = self.release_transport(now)?;
         if action == TransportAction::Seek {
             if !self.can_seek() {
                 return None;

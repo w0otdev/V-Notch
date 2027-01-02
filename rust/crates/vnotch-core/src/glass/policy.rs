@@ -419,7 +419,7 @@ pub fn prepare_lens_constants(lens: &mut [[f32; 4]; 32]) {
     lens[0][1] = 1.0 / lens[0][0].max(1.0);
     lens[1][1] = 1.0 / lens[1][0].max(1.0);
     let half = 0.5 * lens[2][0].min(lens[3][0]);
-    let rim = half.min(if lens[3][1] > 0.0 { lens[3][1] } else { 24.0 });
+    let rim = (half * 0.65).min(if lens[3][1] > 0.0 { lens[3][1] } else { 24.0 });
     let bevel = lens[31][0].clamp(0.0, 1.0);
     let b = lens[10][0].max(0.0);
     let base = lens[11][0].max(0.1) * std::f32::consts::E;
@@ -427,10 +427,14 @@ pub fn prepare_lens_constants(lens: &mut [[f32; 4]; 32]) {
     lens[6][1] = rim;
     lens[6][2] = 1.0 / rim.max(1.0);
     lens[10][1] = b * base.powf(-lens[9][0].max(0.0));
-    lens[12][1] = rate * base.log2();
-    lens[12][2] = 1.386_294_4 * lens[12][1];
+    let profile_scale = (rim / half.max(1.0)).max(0.5);
+    lens[12][1] = rate * base.log2() * profile_scale;
+    lens[12][2] = std::f32::consts::LN_2 * lens[12][1];
+    lens[12][3] = profile_scale;
     lens[15][1] = (0.16 + 0.20 * bevel) * (b * 0.45).min(1.0);
-    lens[30][1] = rim * 1.5 * lens[30][0].max(0.0);
+    let bend = lens[30][0].max(0.0);
+    lens[30][1] = rim * (bend / (1.0 + bend));
+    lens[30][2] = lens[30][1] / profile_scale;
     prepare_lighting_constants(lens, rim, bevel);
 }
 
@@ -442,25 +446,34 @@ fn prepare_lighting_constants(lens: &mut [[f32; 4]; 32], rim: f32, bevel: f32) {
     lens[26][1] = (lens[6][0] * 0.85).max(18.0 + 10.0 * bevel);
     lens[26][2] = 1.0 / lens[26][1];
     lens[26][3] = lens[6][0].max(lens[7][0]).max(rim).max(lens[26][1]);
-    lens[31][1] = 1.8 + 1.6 * bevel;
+    lens[31][1] = (rim * (0.12 + 0.06 * bevel)).max(1.5);
     lens[31][2] = 1.0 / (0.2 - lens[31][1]);
     let w = lens[2][0].max(1.0);
     let h = lens[3][0].max(1.0);
     lens[2][2] = -2.0 / w;
     lens[3][2] = -2.0 / h;
     if lens[24][0] * lens[25][0] > 0.001 {
-        let radius = (h * 0.70).max(1.0);
         lens[22][1] = (lens[22][0].clamp(0.0, 1.0) - 0.5) * w;
         lens[23][1] = (lens[23][0].clamp(0.0, 1.0) - 0.5) * h;
-        lens[22][2] = 1.0 / (w * 0.35).max(radius * 2.0);
-        lens[23][2] = 1.0 / (h * 0.75).max(radius * 1.5);
         let press = lens[25][0].clamp(0.0, 1.0) * lens[24][0].clamp(0.0, 1.0);
-        lens[25][1] = press * 4.712_389;
-        lens[25][2] = lens[27][0].max(0.0) * (0.5 + 3.0 * press);
-        lens[25][3] = 0.5 + 0.5 * press;
+        let spread = press.powi(4);
+        let inverse_radius = |size: f32| {
+            let reach = (size * 0.55).max(w.min(h) * 0.85);
+            1.0 / (rim + (reach - rim) * spread).max(1.0)
+        };
+        lens[22][2] = inverse_radius(w);
+        lens[23][2] = inverse_radius(h);
+        lens[25][2] = lens[27][0].max(0.0) * rim * 0.18;
+        lens[25][3] = press * (0.22 * specular + 0.32 * lens[26][0].max(0.0)).min(1.0);
     }
-    lens[28][1] = (lens[28][0] - 0.5) * w;
-    lens[29][1] = (lens[29][0] - 0.5) * h;
+    let tracking = if lens[27][0] > 0.0 {
+        0.75 * lens[24][0].clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let follow = |light: f32, pointer: f32| light + tracking * (pointer.clamp(0.0, 1.0) - light);
+    lens[28][1] = (follow(lens[28][0], lens[22][0]) - 0.5) * w;
+    lens[29][1] = (follow(lens[29][0], lens[23][0]) - 0.5) * h;
     lens[28][2] = 1.0 / (w * 0.72).max(1.0);
     lens[29][2] = 1.0 / (h * 0.95).max(1.0);
 }
@@ -471,6 +484,50 @@ mod tests {
 
     use super::*;
     use crate::glass::miri_safe_proptest_config;
+
+    #[test]
+    fn rim_light_follows_hover_without_requiring_a_press() {
+        let mut lens = [[0.0; 4]; 32];
+        lens[2][0] = 200.;
+        lens[3][0] = 80.;
+        lens[22][0] = 0.9;
+        lens[23][0] = 0.8;
+        lens[24][0] = 1.;
+        lens[27][0] = 1.;
+        lens[28][0] = 0.5;
+        lens[29][0] = -0.08;
+        prepare_lens_constants(&mut lens);
+        assert!(lens[28][1] > 0. && lens[29][1] > 0.);
+        lens[22][0] = 0.1;
+        prepare_lens_constants(&mut lens);
+        assert!(lens[28][1] < 0.);
+        lens[27][0] = 0.;
+        prepare_lens_constants(&mut lens);
+        assert!(lens[28][1].abs() < f32::EPSILON);
+        assert!(lens[29][1] < 0.);
+    }
+
+    #[test]
+    fn contact_spreads_from_the_pointer_as_pressure_rises() {
+        let mut lens = [[0.; 4]; 32];
+        lens[2][0] = 600.;
+        lens[3][0] = 180.;
+        lens[15][0] = 0.25;
+        lens[22][0] = 0.25;
+        lens[23][0] = 0.5;
+        lens[24][0] = 1.;
+        lens[25][0] = 0.7;
+        prepare_lens_constants(&mut lens);
+        assert_eq!(lens[22][1], -150.);
+        assert_eq!(lens[23][1], 0.);
+        assert!(lens[25][3] > 0.);
+        assert!(150. * lens[22][2] > 1.);
+        assert!(90. * lens[23][2] > 1.);
+        lens[25][0] = 1.;
+        prepare_lens_constants(&mut lens);
+        assert!(150. * lens[22][2] < 1.);
+        assert!(90. * lens[23][2] < 1.);
+    }
 
     #[test]
     fn gpu_result_policy_and_geometry_match_baseline() {

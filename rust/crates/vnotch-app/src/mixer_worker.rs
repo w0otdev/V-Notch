@@ -118,6 +118,19 @@ fn execute(command: Write) -> Result<(), i32> {
     }
 }
 
+pub fn toggle_microphone() {
+    match vnotch_rust::sys::m05::shared_runtime() {
+        Ok(runtime) => {
+            runtime.spawn_blocking(|| {
+                if let Err(hr) = endpoints::capture_volume_toggle_mute() {
+                    report(format_args!("Cannot toggle microphone mute ({hr:#x})"));
+                }
+            });
+        }
+        Err(error) => report(format_args!("Microphone worker unavailable: {error}")),
+    }
+}
+
 fn report(error: std::fmt::Arguments<'_>) {
     let _ = writeln!(io::stderr().lock(), "Audio mixer: {error}");
 }

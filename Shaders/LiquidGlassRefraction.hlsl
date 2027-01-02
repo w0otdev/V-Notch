@@ -1,3 +1,4 @@
+#ifndef GLASS_PREFILTERED_BACKDROP
 sampler2D input : register(s0);
 // Credits to OverShifted for the Liquid Glass Effect (https://github.com/OverShifted/LiquidGlass)
 // Geometry & Dimensions
@@ -41,6 +42,7 @@ float edgeBend           : register(c30); // edge refraction intensity multiplie
 float bevelMode          : register(c31); // 0 = standard continuous lens, 1 = broad bevel
 
 static const float M_E = 2.718281828459045;
+#endif
 
 float2 safeNormalize(float2 v)
 {
@@ -127,12 +129,14 @@ float3 notchDistanceField(
     else if (qx > 0.0)
     {
         // Vertical side segment (between top & bottom corners)
-        return float3(r - qx, localPos.x < 0.0 ? 1.0 : -1.0, 0.0);
+        sdf = qx - r;
+        d = float2(1.0, 0.0);
     }
     else if (qy > 0.0)
     {
         // Top / Bottom horizontal flat segment
-        return float3(r - qy, 0.0, py < 0.0 ? 1.0 : -1.0);
+        sdf = qy - r;
+        d = float2(0.0, py < 0.0 ? -1.0 : 1.0);
     }
     else
     {
@@ -158,16 +162,213 @@ float3 notchDistanceField(
     return float3(-sdf, -outwardNormal.x, -outwardNormal.y);
 }
 
+#ifdef GLASS_PREFILTERED_BACKDROP
+float3 captureLinear(float2 uv)
+{
+    float2 p = clamp(uv * detailRegion.xy, detailRegion.zw, detailRegion.xy - detailRegion.zw);
+    return detailTexture.SampleLevel(linearSampler, p, 0).rgb;
+}
+
+float3 plateSrgb(float2 uv)
+{
+    float2 p = clamp(uv * sourceRegion.xy, sourceRegion.zw, sourceRegion.xy - sourceRegion.zw);
+    return sourceTexture.SampleLevel(linearSampler, p, 0).rgb;
+}
+
+float3 finishPlate(float3 color, float2 pixel)
+{
+    float luma = luminance(color);
+    float saturation = max(lens[20].x, 0.0);
+    saturation = lerp(saturation, min(saturation, 1.0), smoothstep(0.7, 1.0, luma));
+    color = luma + (color - luma) * saturation + lens[21].x;
+    if (lens[14].x > 0.001)
+        color += (rand(floor(pixel)) - 0.5) * (saturate(lens[14].x) * 0.24);
+    return saturate(color);
+}
+
+float4 surfaceSlope(float depth)
+{
+    float edge = 1.0 - depth;
+    float loss = lens[10].y * exp2(-depth * lens[12].y);
+    float base = max(1.0 - loss, 0.0001);
+    float power = max(lens[13].x, 0.1);
+    float curve = pow(base, power);
+    float derivative = loss < 0.9999 ? power * curve * loss * lens[12].z / base : 0.0;
+    float bend = 1.0 - curve + edge * edge * lens[15].y;
+    float slope = derivative + 2.0 * edge * lens[15].y;
+    float envelope = edge * edge;
+    float height = 0.68 + 0.28 * saturate(bend);
+    float falloff = 2.0 * edge * height;
+    if (bend > 0.0 && bend < 1.0)
+        falloff += 0.28 * slope * envelope;
+    float shoulder = envelope * height;
+    float rollScale = lens[6].y / lens[31].y;
+    float roll = saturate(1.0 - depth * rollScale);
+    falloff = falloff * (1.0 - roll * roll) + (0.99 - shoulder) * 2.0 * roll * rollScale;
+    float radialLoss = min(1.0 - curve, 0.5);
+    float radialSlope = curve > 0.5 ? derivative : 0.0;
+    float pull = lens[30].z * radialLoss * edge * edge;
+    float pullSlope = lens[30].z * lens[6].z * edge * (radialSlope * edge + 2.0 * radialLoss);
+    return float4(lerp(shoulder, 0.99, roll * roll), falloff, pull, pullSlope);
+}
+
+float3 transmissionLinear(float2 uv)
+{
+    float3 color = 0.0;
+    [branch]
+    if (lens[18].y <= 0.0)
+        color = captureLinear(uv);
+    else
+        color = srgbToLinear(plateSrgb(uv));
+    return color;
+}
+
+float3 sampleShell(float2 uv, float2 axisUv, float split, float footprint)
+{
+    float3 transmitted = transmissionLinear(uv);
+    if (split > 0.001)
+    {
+        transmitted.r = transmissionLinear(uv - axisUv * split).r;
+        transmitted.b = transmissionLinear(uv + axisUv * split).b;
+    }
+    if (footprint > 1.5)
+    {
+        float2 offset = axisUv * min((footprint - 1.0) * 0.25, 3.0);
+        float3 left = transmissionLinear(uv - offset);
+        float3 right = transmissionLinear(uv + offset);
+        transmitted = 0.5 * transmitted + 0.25 * (left + right);
+    }
+    return transmitted;
+}
+
+float3 shadeShell(float2 baseUv, float2 invSize, float2 localPos, float2 normal, float depth)
+{
+    const float eta = 1.0 / 1.5;
+    float4 slope = surfaceSlope(depth);
+    float sinI = slope.x;
+    float cosI = sqrt(saturate(1.0 - sinI * sinI));
+    float cosT = sqrt(saturate(1.0 - eta * eta * sinI * sinI));
+    float edge = 1.0 - depth;
+    float2 along = float2(-normal.y, normal.x);
+    float2 centerScale = float2(lens[2].z, lens[3].z);
+    float2 toCenter = localPos * centerScale;
+    normal = safeNormalize(normal + along * (0.85 * edge * dot(toCenter, along)));
+    float3 surface = float3(-normal * sinI, cosI);
+    float3 ray = refract(float3(0, 0, -1), surface, eta);
+    float lever = lens[30].y;
+    float tangent = dot(ray.xy, normal) / max(-ray.z, 0.0001);
+    float path = lever * (1.0 + tangent * tangent);
+    float stepSize = 1.0 - path * lens[6].z * slope.y * (1.0 / cosI - eta / cosT);
+    stepSize += slope.z * dot(normal * normal, centerScale) - slope.w * dot(normal, toCenter);
+    float split = min(3.0, 0.05 * max(lens[19].x, 0.0) * path * eta * eta * sinI / cosT);
+    float2 axisUv = normal * invSize;
+    float2 uv = baseUv + (normal * (lever * tangent) + toCenter * slope.z) * invSize;
+    if (lens[17].x > 0.001)
+    {
+        float2 wave = sin(localPos.yx * 0.085 + localPos * 0.045);
+        uv += wave * (lens[17].x * 5.0 * edge * edge) * invSize;
+    }
+    float3 transmitted = sampleShell(uv, axisUv, split, abs(stepSize));
+    float3 reflection = reflect(float3(0, 0, -1), surface);
+    float2 mirrorUv = baseUv + reflection.xy * (lens[6].y * (0.65 + depth)) * invSize;
+    float3 reflected = captureLinear(1.0 - abs(1.0 - abs(mirrorUv)));
+    float2 lightPos = float2(lens[28].y, lens[29].y);
+    float2 lightScale = float2(lens[28].z, lens[29].z);
+    float2 lightDelta = (lightPos - localPos) * lightScale;
+    float3 light = normalize(float3(lightPos * lightScale, -0.4));
+    float projection = dot(reflection.xy, light.xy);
+    float key = saturate(reflection.z * light.z + projection);
+    float opposite = saturate(reflection.z * light.z - projection);
+    float proximity = 1.0 - 0.65 * smoother01(length(lightDelta));
+    float specular = pow(key, 4.0) * (0.75 + 0.25 * proximity) + 0.75 * pow(opposite, 4.0);
+    float touch = saturate(lens[24].x) * max(lens[26].x, 0.0) * (1.0 + saturate(lens[25].x));
+    float fresnel = 0.04 + 0.96 * pow(1.0 - cosI, 5.0);
+    float fromTop = localPos.y + 0.5 * lens[3].x;
+    float inset = depth * lens[6].y;
+    float sideFade = smoother01((fromTop - inset) / (2.0 * lens[31].y));
+    float exposed = lerp(sideFade, 1.0, saturate(lens[7].x));
+    float roll = smoother01(1.0 - inset / lens[31].y);
+    float lip = exposed * roll;
+    float rim = exposed * fresnel * edge * edge;
+    float3 color = lerp(transmitted, reflected, saturate(rim * lens[16].z * 4.0));
+    float glowBand = lip * smoothstep(0.0, 1.0, (lens[17].y - depth * lens[12].w) * lens[17].z);
+    color *= 1.0 + lens[15].w * directionalGlow(float2(-toCenter.x, toCenter.y)) * glowBand;
+    float irradiance = lens[15].x * (0.05 + 7.0 * roll * specular);
+    irradiance += touch * 8.0 * roll * pow(key, 18.0) * proximity;
+    float shine = rim * irradiance;
+    color = (color + shine) / (1.0 + shine);
+    float contrast = abs(luminance(transmitted - reflected));
+    float focus = lip * contrast * saturate(1.0 - abs(stepSize)) * edge * edge;
+    color += transmitted * focus * min(lens[16].y, 1.0) * (0.5 + 0.5 * dot(normal, light.xy));
+    return linearToSrgb(color);
+}
+
+float4 refractPs(VertexOutput i) : SV_Target
+{
+    float2 invSize = float2(lens[0].y, lens[1].y);
+    float2 halfSize = 0.5 * float2(lens[2].x, lens[3].x);
+    float bleed = max(GLASS_BLEED, 0.0);
+    float2 pixel = i.position.xy - bleed;
+    float2 localPos = pixel - halfSize;
+    if (any(abs(localPos) > halfSize + bleed + 1.5))
+        return 0.0;
+
+    float2 baseUv = (pixel + float2(lens[4].x, lens[5].x)) * invSize;
+    float2 clearance = halfSize - abs(localPos);
+    float pressed = saturate(lens[24].x) * saturate(lens[25].x);
+    if (min(clearance.x, clearance.y) >= lens[26].w && pressed <= 0.001)
+        return float4(finishPlate(plateSrgb(baseUv), pixel), 1.0);
+
+    float3 field = notchDistanceField(localPos, halfSize, lens[7].x, lens[6].x, max(lens[8].x, 1.05));
+    float alpha = saturate(field.x + 0.5);
+    if (alpha <= 0.0)
+    {
+        if (bleed > 0.0)
+            return float4(finishPlate(plateSrgb(baseUv), pixel), 1.0);
+        return 0.0;
+    }
+
+    float2 uv = baseUv;
+    float2 normal = field.yz;
+    float illumination = 0.0;
+    if (pressed > 0.001)
+    {
+        float2 delta = localPos - float2(lens[22].y, lens[23].y);
+        float2 radial = delta * float2(lens[22].z, lens[23].z);
+        float falloff = saturate(1.0 - dot(radial, radial));
+        float contact = falloff * falloff;
+        float2 flex = radial * (pressed * contact);
+        uv -= flex * (lens[25].z * 3.0) * invSize;
+        normal = safeNormalize(normal - flex * 0.45);
+        illumination = contact * lens[25].w;
+    }
+    float depth = saturate(field.x * lens[6].z);
+    float3 color;
+    if (depth < 1.0)
+        color = shadeShell(uv, invSize, localPos, normal, depth);
+    else
+        color = plateSrgb(uv);
+    if (illumination > 0.0)
+    {
+        float3 transmitted = srgbToLinear(color);
+        float3 response = (0.04 + transmitted) * saturate(1.0 - transmitted);
+        color = linearToSrgb(transmitted + illumination * response);
+    }
+    color = finishPlate(color, pixel);
+    if (bleed > 0.0)
+    {
+        if (alpha < 1.0)
+            color = lerp(finishPlate(plateSrgb(baseUv), pixel), color, alpha);
+        return float4(color, 1.0);
+    }
+    return float4(color * alpha, alpha);
+}
+#else
 // Ultra-fast Bilinear Texture Sampling
 float3 sampleSource(float2 sourcePixel, float2 rcpSourceSize)
 {
-#ifdef GLASS_RIM
-    // The native sampler already clamps to the active subrectangle.
-    return tex2D(input, sourcePixel * rcpSourceSize).rgb;
-#else
     float2 uv = saturate(sourcePixel * rcpSourceSize);
     return tex2D(input, uv).rgb;
-#endif
 }
 
 // Hardware-bilinear 9-tap Gaussian blur inside the single refraction pass.
@@ -175,9 +376,6 @@ float3 sampleSource(float2 sourcePixel, float2 rcpSourceSize)
 float3 sampleBlurredSource(float2 sourcePixel, float2 rcpSourceSize, float radius)
 {
     float3 center = sampleSource(sourcePixel, rcpSourceSize);
-#ifdef GLASS_PREFILTERED_BACKDROP
-    return center;
-#else
     if (radius < 0.5)
         return center;
 
@@ -194,14 +392,12 @@ float3 sampleBlurredSource(float2 sourcePixel, float2 rcpSourceSize, float radiu
     sum += sampleSource(sourcePixel + float2( 0.0,   d2.x), rcpSourceSize) * 0.08;
     sum += sampleSource(sourcePixel + float2( 0.0,  -d2.x), rcpSourceSize) * 0.08;
     return sum;
-#endif
 }
 
 // Integrate about the original ray. For a compressed pixel the two halves
 // also measure the colour gradient along the direction of dispersion.
 float3 sampleTransmission(float2 pixel, float2 axis, float spread, float chroma, float2 rcpSize, float blur)
 {
-#ifndef GLASS_PREFILTERED_BACKDROP
     // WPF may already take nine taps per ray for its blur. Keep its PS 3.0
     // sampler budget at two rays, including when the bevel is compressed.
     bool filtered = spread > 0.125 && blur < 0.5;
@@ -216,38 +412,6 @@ float3 sampleTransmission(float2 pixel, float2 axis, float spread, float chroma,
         col += (inner - col) * weight;
     }
     return saturate(col);
-#else
-    if (spread <= 0.125 || blur >= 0.5)
-    {
-        float3 principal = sampleBlurredSource(pixel, rcpSize, blur);
-        if (chroma > 0.01)
-        {
-            float3 blue = sampleBlurredSource(pixel + axis * chroma, rcpSize, blur);
-            principal.rb += (blue.rb - principal.rb) * float2(-0.45, 1.0);
-        }
-        return saturate(principal);
-    }
-    float2 offset = axis * spread;
-    float split = 0.5 * saturate((spread - 0.5) * 2.0);
-    float2 inner = offset * (1.0 - split);
-    float3 minus = sampleSource(pixel - inner, rcpSize);
-    float3 plus = sampleSource(pixel + inner, rcpSize);
-    if (split > 0.0)
-    {
-        float2 outer = offset * (1.0 + split);
-        minus = 0.5 * (minus + sampleSource(pixel - outer, rcpSize));
-        plus = 0.5 * (plus + sampleSource(pixel + outer, rcpSize));
-    }
-    float3 col = (minus + plus) * 0.5;
-    if (chroma > spread)
-    {
-        float3 blue = sampleSource(pixel + axis * chroma, rcpSize);
-        col.rb += (blue.rb - col.rb) * float2(-0.45, 1.0);
-    }
-    else
-        col.rb += (plus.rb - minus.rb) * (0.5 * chroma / spread) * float2(-0.45, 1.0);
-    return saturate(col);
-#endif
 }
 
 // Plain backdrop for the animation bleed band, with the same tone adjustments
@@ -273,23 +437,7 @@ float4 shadeGlass(float2 rasterPixel, float2 rcpSourceSize)
 {
     float2 notchSize = float2(notchW, notchH);
 
-    // GPU path only: while the notch animates, the lens is drawn `bleed` pixels
-    // in from the frame origin and the surrounding pixels carry the plain
-    // backdrop at full alpha. WPF shifts the frame back and its live clip cuts
-    // the shape, so late frames never reveal the dark shadow layer behind them.
-    // bleed == 0 (always in the WPF effect) keeps the original output exactly.
-#ifdef GLASS_BLEED
-    float bleed = max(GLASS_BLEED, 0.0);
-#else
     float bleed = 0.0;
-#endif
-    // GPU path only: optical rim width in pixels (from the ZRadius setting, as the
-    // CPU renderer uses). The WPF effect uses a fixed 24 px cap.
-#ifdef GLASS_RIM
-    float rimCap = max(GLASS_RIM, 0.0);
-#else
-    float rimCap = 0.0;
-#endif
     float npx = rasterPixel.x - bleed;
     float npy = rasterPixel.y - bleed;
 
@@ -317,47 +465,14 @@ float4 shadeGlass(float2 rasterPixel, float2 rcpSourceSize)
     float bend   = max(edgeBend, 0.0);
 
     // Compute SDF and normal
-    float2 fieldPos = localPos;
-    float2 fieldHalf = halfSize;
-    if (rimCap > 0.0 && topCornerR < 0.5)
-    {
-        // Square top corners: the notch hangs from the screen edge, so the top is
-        // not a glass edge. Push it out of the field so no lens runs along it.
-        float lift = rimCap * 4.0 + 2.0;
-        fieldPos.y += lift * 0.5;
-        fieldHalf.y += lift * 0.5;
-    }
-#ifdef GLASS_PREFILTERED_BACKDROP
-    float rimRadius = lens[6].y;
-    float invRim = lens[6].z;
-    float edgeLoss = lens[10].y;
-    float decay = lens[12].y;
-    float dome = lens[15].y;
-    float lever = lens[30].y;
-#else
     float notchRadius = min(halfSize.x, halfSize.y);
-    float rimRadius = min(notchRadius, rimCap > 0.0 ? rimCap : 24.0);
+    float rimRadius = min(notchRadius, 24.0);
     float invRim = 1.0 / max(rimRadius, 1.0);
     float logBase = log2(paramC * M_E);
     float edgeLoss = paramB * exp2(-paramA * logBase);
     float decay = paramD * logBase;
     float dome = lerp(0.16, 0.36, bevelAmt) * saturate(paramB * 0.45);
     float lever = rimRadius * 1.5 * bend;
-#endif
-#ifdef GLASS_PREFILTERED_BACKDROP
-    float invLightRim = lens[26].z;
-    float reflectScale = lens[16].y;
-    float reflectPeak = lens[16].z;
-    float glintScale = lens[15].z;
-    float chamferWidth = lens[31].y;
-    float invChamferRange = lens[31].z;
-    float inset = lens[26].w;
-    float2 clearance = fieldHalf - abs(fieldPos);
-    // Beyond every corner and optical band there is just the backdrop and its
-    // finish. Native capture already supplies a filtered texture here.
-    if (min(clearance.x, clearance.y) >= inset && pressAmount * pointerActive <= 0.001)
-        return float4(finishGlass(sampleSource(basePixel, rcpSourceSize), localPos + halfSize), 1.0);
-#else
     float invLightRim = 1.0 / max(bottomCornerR * 0.85, lerp(18.0, 28.0, bevelAmt));
     float specStrength = clamp(u_glowWeight, 0.0, 2.5);
     float reflectScale = clamp(u_glowBias, 0.0, 2.5) * 0.72 + specStrength * 0.42;
@@ -365,21 +480,12 @@ float4 shadeGlass(float2 rasterPixel, float2 rcpSourceSize)
     float glintScale = 0.14 + 0.35 * specStrength;
     float chamferWidth = lerp(1.8, 3.4, bevelAmt);
     float invChamferRange = 1.0 / (0.2 - chamferWidth);
-#endif
-    float3 field = notchDistanceField(fieldPos, fieldHalf, topCornerR, bottomCornerR, nSquircle);
+    float3 field = notchDistanceField(localPos, halfSize, topCornerR, bottomCornerR, nSquircle);
     float insidePixels = field.x;
     float2 inwardNormal = field.yz;
 
     // Smooth anti-aliased silhouette alpha
     float alpha = saturate(insidePixels + 0.5);
-#ifdef GLASS_PREFILTERED_BACKDROP
-    if (alpha <= 0.0)
-    {
-        if (bleed > 0.0)
-            return float4(bleedBackdrop(basePixel, rcpSourceSize), 1.0);
-        return float4(0.0, 0.0, 0.0, 0.0);
-    }
-#endif
 
     // Optical Rim & Normalized depth [0, 1] from edge to center
     float distNorm = saturate(insidePixels * invRim);
@@ -396,13 +502,6 @@ float4 shadeGlass(float2 rasterPixel, float2 rcpSourceSize)
 
     if (pressed > 0.001)
     {
-#ifdef GLASS_PREFILTERED_BACKDROP
-        float2 pointerDelta = localPos - float2(lens[22].y, lens[23].y);
-        float interactionDist = length(pointerDelta * float2(lens[22].z, lens[23].z));
-        float ripplePhase = lens[25].y;
-        float flex = lens[25].z;
-        float energyGain = lens[25].w;
-#else
         float2 pointer01 = saturate(float2(pointerX, pointerY));
         float2 pointerLocal = pointer01 * notchSize - halfSize;
         float2 pointerDelta = localPos - pointerLocal;
@@ -413,7 +512,6 @@ float4 shadeGlass(float2 rasterPixel, float2 rcpSourceSize)
         float ripplePhase = pressed * 4.71238898;
         float flex = max(flexStrength, 0.0) * lerp(0.5, 3.5, pressed);
         float energyGain = lerp(0.5, 1.0, pressed);
-#endif
         interactionMask = smoothstep(1.0, 0.0, interactionDist) * active;
         interactionEnergy = interactionMask * energyGain;
 
@@ -433,15 +531,8 @@ float4 shadeGlass(float2 rasterPixel, float2 rcpSourceSize)
     float grazing = oneMinusDist * oneMinusDist;
     // Scale lens-local coordinates towards the centre, as in the reference
     // shader. This also bends lines running across a flat side of the tray.
-#ifdef GLASS_PREFILTERED_BACKDROP
-    float2 bendAxis = localPos * float2(lens[2].z, lens[3].z);
-#else
     float2 bendAxis = -localPos / halfSize;
-#endif
     float2 displacement = 0.0;
-#ifdef GLASS_PREFILTERED_BACKDROP
-    float radialStep = 1.0;
-#endif
     if (oneMinusDist > 0.0)
     {
         float loss = edgeLoss * exp2(-distNorm * distNorm * decay);
@@ -451,14 +542,6 @@ float4 shadeGlass(float2 rasterPixel, float2 rcpSourceSize)
         if (abs(fPow - 1.0) >= 0.001)
             factor = pow(bounded, fPow);
         displacement = bendAxis * ((1.0 - factor) * lever * oneMinusDist);
-#ifdef GLASS_PREFILTERED_BACKDROP
-        // Differentiate the same ray to size the filter around its original
-        // centre. The clamp has zero slope on either plateau.
-        float slope = loss * (lens[12].z * distNorm) + 2.0 * oneMinusDist * dome;
-        if (abs(fPow - 1.0) >= 0.001) slope *= fPow * factor / bounded;
-        if (ray != bounded) slope = 0.0;
-        radialStep = 1.0 - lever * invRim * (1.0 - factor + oneMinusDist * slope);
-#endif
 
         float distortAmt = clamp(u_glowEdge0, 0.0, 2.0);
         if (distortAmt > 0.001)
@@ -477,15 +560,11 @@ float4 shadeGlass(float2 rasterPixel, float2 rcpSourceSize)
     float2 outwardNormal = -inwardNormal;
     float chromaAmount = min(max(u_chroma, 0.0) * 2.0, 3.0) * grazing;
     float activeBlur = clamp(blurRadius, 0.0, 28.0);
-#ifdef GLASS_PREFILTERED_BACKDROP
-    float footprintSq = radialStep * radialStep;
-#else
     // Measure the bent ray in actual WPF screen pixels before clipping the
     // silhouette, so all four lanes contribute a valid derivative at the lip.
     float2 footprint = float2(dot(ddx(sourcePixel), inwardNormal), dot(ddy(sourcePixel), inwardNormal));
     float footprintSq = dot(footprint, footprint);
     if (alpha <= 0.0) return 0.0;
-#endif
     float spread = 0.25 * sqrt(max(footprintSq - 1.0, 0.0));
     float3 col = sampleTransmission(sourcePixel, bendAxis, spread, chromaAmount, rcpSourceSize, activeBlur);
 
@@ -536,15 +615,10 @@ float4 shadeGlass(float2 rasterPixel, float2 rcpSourceSize)
         if (rim > 0.0001 || pressed > 0.001)
         {
             // Animated/spring-tracked light source local coordinate
-#ifdef GLASS_PREFILTERED_BACKDROP
-            float2 lightRay = float2(lens[28].y, lens[29].y) - localPos;
-            float2 scaledLightRay = lightRay * float2(lens[28].z, lens[29].z);
-#else
             float2 lightLocal = float2(lightX, lightY) * notchSize - halfSize;
             float2 lightRay = lightLocal - localPos;
             float2 lightDistanceScale = max(notchSize * float2(0.72, 0.95), float2(1.0, 1.0));
             float2 scaledLightRay = lightRay / lightDistanceScale;
-#endif
             float facing = max(dot(outwardNormal, lightRay), 0.0);
             float facingSq = saturate(facing * facing / max(dot(lightRay, lightRay), 0.000001));
             float lightFacing4 = facingSq * facingSq;
@@ -579,7 +653,6 @@ float4 shadeGlass(float2 rasterPixel, float2 rcpSourceSize)
     return float4(col * alpha, alpha);
 }
 
-#ifndef GLASS_PREFILTERED_BACKDROP
 float4 main(float2 uv : TEXCOORD) : COLOR
 {
     if (min(min(srcW, srcH), min(notchW, notchH)) < 1.0)

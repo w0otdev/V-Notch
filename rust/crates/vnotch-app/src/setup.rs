@@ -53,10 +53,6 @@ enum Installation {
 
 const CARET_BLINK: f64 = 0.53;
 
-fn exp4(t: f64) -> f64 {
-    crate::motion::exponential(t, 4.0)
-}
-
 fn quad_out(t: f64) -> f64 {
     let u = 1.0 - t.clamp(0.0, 1.0);
     1.0 - u * u
@@ -108,11 +104,10 @@ impl HoverTween {
     }
 }
 
-#[derive(Clone, Copy)]
 struct SetupMotion {
     controls: [ButtonMotion; 9],
-    close_hover: HoverTween,
     lang_hover: [HoverTween; LANGUAGES.len()],
+    language_buttons: crate::motion::ButtonSprings<usize>,
     languages: [LanguageMotion; LANGUAGES.len()],
     path_focus: f64,
     checks: [f64; 3],
@@ -160,8 +155,8 @@ impl SetupMotion {
     fn new(language: &str, checks: [bool; 3]) -> Self {
         Self {
             controls: [ButtonMotion::default(); 9],
-            close_hover: HoverTween::rest(1.0),
             lang_hover: [HoverTween::rest(0.0); LANGUAGES.len()],
+            language_buttons: Default::default(),
             languages: LANGUAGES.map(|(code, ..)| LanguageMotion::new(code == language)),
             path_focus: 0.0,
             checks: checks.map(|v| if v { 1.0 } else { 0.0 }),
@@ -557,15 +552,8 @@ impl Wizard {
         }
     }
     fn close_scale(&self) -> f64 {
-        if self.reduced() {
-            if self.hover == Some(Control::Close) {
-                1.15
-            } else {
-                1.0
-            }
-        } else {
-            self.motion.close_hover.value(0.15, exp4)
-        }
+        let motion = self.control_motion(Control::Close);
+        motion.spring.scale_with_lift(motion.now, 0.90, 0.15)
     }
 
     pub(crate) fn language_hover(&self, index: usize) -> f64 {
@@ -605,7 +593,7 @@ impl Wizard {
             None => match control {
                 Control::Language(i) if i < LANGUAGES.len() => ButtonMotion {
                     hover: self.language_hover(i),
-                    press: 0.0,
+                    ..ButtonMotion::default()
                 },
                 _ => ButtonMotion::default(),
             },
@@ -745,16 +733,24 @@ impl Wizard {
         }
         changed
     }
+    pub fn drag_button(&mut self, point: (f64, f64)) -> bool {
+        let Some(control) = self.pressed else {
+            return false;
+        };
+        if matches!(control, Control::Language(_)) {
+            self.sync_language_buttons();
+            return self.motion.language_buttons.drag(point);
+        }
+        let Some(i) = control_slot(control) else {
+            return false;
+        };
+        let flags = self.control_flags(control);
+        let motion = &mut self.motion.controls[i];
+        motion.advance(flags, 0.0);
+        motion.spring.drag(point)
+    }
     fn step_button_controls(&mut self, dt: f64) {
         let reduced = self.reduced();
-        let close_target = if self.hover == Some(Control::Close) {
-            1.15
-        } else {
-            1.0
-        };
-        self.motion
-            .close_hover
-            .step((close_target, reduced), (0.15, dt), exp4);
         for (i, control) in ALL_CONTROLS.into_iter().enumerate() {
             let flags = self.control_flags(control);
             let motion = &mut self.motion.controls[i];
@@ -764,8 +760,7 @@ impl Wizard {
                     Control::Close | Control::Next | Control::Back | Control::Cancel
                 )
             {
-                step_scalar(&mut motion.hover, flags.hovered, (0.15, 0.15), dt);
-                step_scalar(&mut motion.press, flags.pressed, (0.08, 0.15), dt);
+                motion.advance_timed(flags, dt, [0.15, 0.15, 0.08, 0.15]);
             } else {
                 motion.advance(flags, dt);
             }
@@ -801,8 +796,23 @@ impl Wizard {
         }
         self.step_caret_blink(focused, dt);
     }
+    fn sync_language_buttons(&mut self) {
+        let index = |control| match control {
+            Some(Control::Language(i)) => Some(i),
+            _ => None,
+        };
+        let reduced = self.reduced();
+        self.motion.language_buttons.sync(
+            index(self.hover).as_ref(),
+            index(self.pressed.or(self.space)).as_ref(),
+            reduced,
+        );
+    }
+
     fn step_languages(&mut self, dt: f64) {
         let reduced = self.reduced();
+        self.sync_language_buttons();
+        self.motion.language_buttons.advance(dt, reduced);
         for i in 0..LANGUAGES.len() {
             let hovered = f64::from(self.hover == Some(Control::Language(i)));
             self.motion.lang_hover[i].step((hovered, reduced), (0.13, dt), quad_out);
@@ -813,16 +823,10 @@ impl Wizard {
         if self.reduced() {
             return false;
         }
-        let close_target = if self.hover == Some(Control::Close) {
-            1.15
-        } else {
-            1.0
-        };
-        let buttons = self.motion.close_hover.moving(close_target, 0.15)
-            || ALL_CONTROLS
-                .into_iter()
-                .enumerate()
-                .any(|(i, c)| self.motion.controls[i].moving(self.control_flags(c)));
+        let buttons = ALL_CONTROLS
+            .into_iter()
+            .enumerate()
+            .any(|(i, c)| self.motion.controls[i].moving(self.control_flags(c)));
         let focus_target = if self.path_focused() { 1.0 } else { 0.0 };
         let focus = (self.motion.path_focus - focus_target).abs() > f64::EPSILON;
         let checks = self
@@ -835,7 +839,7 @@ impl Wizard {
             let hovered = f64::from(self.hover == Some(Control::Language(i)));
             self.motion.lang_hover[i].moving(hovered, 0.13) || self.motion.languages[i].moving()
         });
-        buttons || focus || checks || langs
+        buttons || focus || checks || langs || self.motion.language_buttons.moving()
     }
     pub fn moving(&self) -> bool {
         self.turn.is_some()
@@ -1168,17 +1172,15 @@ mod tests {
     }
 
     #[test]
-    fn setup_close_and_footer_reach_hover_at_150_ms() {
+    fn setup_close_overshoots_and_footer_reaches_hover() {
         let mut w = Wizard::preview("en", String::new(), 0);
         w.hover = Some(Control::Close);
         w.advance(0.075);
-        assert!(
-            (w.close_scale() - (1.0 + 0.15 * crate::motion::exponential(0.5, 4.0))).abs() < 1e-8
-        );
-        w.advance(0.075);
+        assert!(w.close_scale() > 1.15);
+        w.advance(0.1);
         assert_eq!(w.close_scale(), 1.15);
         w.hover = Some(Control::Next);
-        w.advance(0.15);
+        w.advance(0.18);
         assert_eq!(w.close_scale(), 1.0);
         assert_eq!(w.control_motion(Control::Next).hover, 1.0);
     }
@@ -1290,8 +1292,11 @@ mod tests {
         let mut view = SetupView::new(96, 800.0, 620.0)?;
         view.draw(&mut wizard)?;
         let zoom = SetupView::entrance(&wizard).0;
-        let point = view.content_point((400.0 + 374.0 * zoom, 310.0 - 281.0 * zoom));
+        let (sx, sy) = crate::motion::liquid_axes(zoom);
+        assert!(sx > sy);
+        let point = view.content_point((400.0 + 374.0 * sx, 310.0 - 281.0 * sy));
         assert!((point.0 - 774.0).abs() < 1e-8);
+        assert!((point.1 - 29.0).abs() < 1e-8);
         assert_eq!(view.hit(point), Some(Control::Close));
         Ok(())
     }
@@ -1627,18 +1632,17 @@ mod tests {
     }
 
     #[test]
-    fn close_hover_uses_directional_exp_out_on_leave_and_no_press_shrink() {
+    fn close_holds_compression_and_rebounds_on_release() {
         let mut w = Wizard::preview("en", String::new(), 0);
         w.hover = Some(Control::Close);
         w.pressed = Some(Control::Close);
         w.advance(0.15);
-        assert!((w.close_scale() - 1.15).abs() < 1e-8);
-        w.hover = None;
+        assert_eq!(w.close_scale(), 0.90);
         w.pressed = None;
         w.advance(0.075);
-        let expected_leave = crate::motion::mix(1.15, 1.0, exp4(0.5));
-        assert!((w.close_scale() - expected_leave).abs() < 1e-8);
-        w.advance(0.075);
+        assert!(w.close_scale() > 1.15);
+        w.hover = None;
+        w.advance(0.18);
         assert!((w.close_scale() - 1.0).abs() < 1e-8);
     }
 
@@ -1676,8 +1680,12 @@ mod tests {
         w.pressed = Some(Control::Language(0));
         w.advance(0.08);
         view.draw(&mut w)?;
-        assert!(view.image == rest);
+        assert!(view.image != rest);
+        assert_eq!(view.hit_rect(Control::Language(0)), Some(bounds));
         w.pressed = None;
+        w.advance(0.24);
+        view.draw(&mut w)?;
+        assert!(view.image == rest);
         w.press(Control::Language(1));
         w.advance(0.08);
         assert!((w.language_pose(1).scale - 0.97).abs() < 1e-8);

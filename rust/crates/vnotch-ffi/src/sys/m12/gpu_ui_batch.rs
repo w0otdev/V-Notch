@@ -42,6 +42,8 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 
 const D3DCOMPILE_OPTIMIZATION_LEVEL3: u32 = 1 << 15;
+#[cfg(test)]
+const D3DCOMPILE_WARNINGS_ARE_ERRORS: u32 = 1 << 18;
 const INITIAL_INSTANCE_CAPACITY: usize = 256;
 
 /// Embedded HLSL instanced SDF uber-shader (SM 4.0 compatible: FL 10.0/10.1/11.0 Hardware & WARP).
@@ -388,7 +390,12 @@ fn format_compile_error(
     ))
 }
 
-fn compile_hlsl(source: &str, entry: &CStr, target: &CStr) -> Result<Vec<u8>, GpuUiBatchError> {
+fn compile_hlsl(
+    source: &str,
+    entry: &CStr,
+    target: &CStr,
+    flags: u32,
+) -> Result<Vec<u8>, GpuUiBatchError> {
     let compile = load_d3d_compile()?;
     let mut code_raw: *mut c_void = core::ptr::null_mut();
     let mut err_raw: *mut c_void = core::ptr::null_mut();
@@ -397,12 +404,12 @@ fn compile_hlsl(source: &str, entry: &CStr, target: &CStr) -> Result<Vec<u8>, Gp
         compile(
             source.as_ptr().cast(),
             source.len(),
-            c"ui_batch.hlsl".as_ptr().cast(),
+            entry.as_ptr().cast(),
             core::ptr::null(),
             core::ptr::null(),
             entry.as_ptr().cast(),
             target.as_ptr().cast(),
-            D3DCOMPILE_OPTIMIZATION_LEVEL3,
+            D3DCOMPILE_OPTIMIZATION_LEVEL3 | flags,
             0,
             &raw mut code_raw,
             &raw mut err_raw,
@@ -423,13 +430,20 @@ fn compile_hlsl(source: &str, entry: &CStr, target: &CStr) -> Result<Vec<u8>, Gp
         .ok_or_else(|| GpuUiBatchError::ShaderCompile("D3DCompile returned empty bytecode".into()))
 }
 
+#[cfg(test)]
+const LENS_HLSL: &str = concat!(
+    include_str!("../../../../../../Shaders/GlassGpu.hlsl"),
+    "\n",
+    include_str!("../../../../../../Shaders/LiquidGlassRefraction.hlsl"),
+);
+
 type CompiledUberShaders = (Vec<u8>, Vec<u8>);
 
 fn compiled_uber_shaders() -> Result<&'static CompiledUberShaders, GpuUiBatchError> {
     static SHADERS: OnceLock<Result<CompiledUberShaders, GpuUiBatchError>> = OnceLock::new();
     let res = SHADERS.get_or_init(|| {
-        let vs = compile_hlsl(UI_BATCH_HLSL, c"vs_main", c"vs_4_0")?;
-        let ps = compile_hlsl(UI_BATCH_HLSL, c"ps_main", c"ps_4_0")?;
+        let vs = compile_hlsl(UI_BATCH_HLSL, c"vs_main", c"vs_4_0", 0)?;
+        let ps = compile_hlsl(UI_BATCH_HLSL, c"ps_main", c"ps_4_0", 0)?;
         Ok((vs, ps))
     });
     res.as_ref().map_err(Clone::clone)
@@ -1385,6 +1399,20 @@ mod tests {
             );
         }
         b
+    }
+
+    #[test]
+    fn native_lens_compiles_for_feature_level_ten() -> Result<(), super::GpuUiBatchError> {
+        for entry in [c"cropPs", c"upPs", c"upResolvePs", c"refractPs"] {
+            let shader = super::compile_hlsl(
+                super::LENS_HLSL,
+                entry,
+                c"ps_4_0",
+                super::D3DCOMPILE_WARNINGS_ARE_ERRORS,
+            )?;
+            assert!(shader.starts_with(b"DXBC"));
+        }
+        Ok(())
     }
 
     #[test]
