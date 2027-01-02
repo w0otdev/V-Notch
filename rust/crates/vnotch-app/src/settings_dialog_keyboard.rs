@@ -167,6 +167,10 @@ impl FocusControls<'_> {
                     |a| matches!(a, Action::Swatch(r, i) if r == row && i == next),
                 )
             }
+            Some(Action::Select(kind, index)) if self.editor.input.dropdown.is_none() => {
+                let next = if forward { index.saturating_add(1) } else { index.saturating_sub(1) };
+                renderer.focus_matching(self.editor, |a| matches!(a, Action::Select(k,i) if k==kind && i==next))
+            }
             Some(Action::Choose(field, value)) => renderer.focus_matching(
                 self.editor,
                 |a| matches!(a, Action::Choose(f, v) if std::ptr::fn_addr_eq(f, field) && value != v),
@@ -192,7 +196,8 @@ impl FocusControls<'_> {
         let Some(target) = self.next_group_target(rect, forward)? else {
             return Ok(None);
         };
-        let Some(action @ (Action::Swatch(..) | Action::Choose(..))) = self.view.focus_hit(target)
+        let Some(action @ (Action::Swatch(..) | Action::Choose(..) | Action::Select(..))) =
+            self.view.focus_hit(target)
         else {
             return Ok(None);
         };

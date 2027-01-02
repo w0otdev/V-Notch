@@ -216,6 +216,32 @@ mod tests {
     }
 
     #[test]
+    fn lens_interpolates_a_subpixel_edge() -> Result<()> {
+        let mut font = Font::new(96)?;
+        let mut image = RgbaImage::from_fn(60, 34, |x, _| {
+            image::Rgba([if x < 54 { 0 } else { 255 }, 0, 0, 255])
+        });
+        let mut canvas = Canvas {
+            target: Target {
+                clip: Clip {
+                    left: 0,
+                    top: 0,
+                    right: 60,
+                    bottom: 34,
+                },
+                image: &mut image,
+                origin: (0.0, 0.0),
+                scale: 1.0,
+                opacity: 1.0,
+            },
+            font: &mut font,
+        };
+        canvas.lens([0.0, 0.0, 60.0, 34.0], 1.0, |_| Ok(()))?;
+        assert!((48..56).any(|x| (1..255).contains(&image.get_pixel(x, 16)[0])));
+        Ok(())
+    }
+
+    #[test]
     fn glass_pill_never_modifies_pixels_outside_its_sdf_at_any_dpi() -> Result<()> {
         let rect = [24.0, 18.0, 110.0, 36.0];
         let bg = [12, 14, 18, 255];
@@ -240,6 +266,12 @@ mod tests {
                 font: &mut font,
             };
             canvas.glass_pill(rect, rect[3] * 0.5, ([20; 3], 1.0));
+            canvas.lens(rect, 1.0, |surface| {
+                surface.fill(rect, 0.0, WHITE);
+                Ok(())
+            })?;
+            assert_eq!(canvas.target.clip.left, clip.left);
+            assert_eq!(canvas.target.clip.right, clip.right);
             let edges = [
                 rect[0] * scale,
                 rect[1] * scale,
@@ -1188,6 +1220,73 @@ impl Canvas<'_> {
                 }
             }
         }
+    }
+
+    pub(crate) fn lens(
+        &mut self,
+        rect: Rect,
+        lift: f64,
+        draw: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        let (edges, [left, top, right, bottom]) = pixel_edges(&self.target, rect);
+        if left >= right || top >= bottom || self.target.opacity <= 0.0 {
+            return Ok(());
+        }
+        let clip = self.target.clip;
+        let snapshot = |image: &RgbaImage| {
+            image::imageops::crop_imm(image, left, top, right - left, bottom - top).to_image()
+        };
+        let behind = snapshot(self.target.image);
+        self.target.clip.left = left;
+        self.target.clip.right = right;
+        self.target.clip.top = top;
+        self.target.clip.bottom = bottom;
+        let result = draw(self);
+        self.target.clip = clip;
+        result?;
+        let lift = lift.clamp(0.0, 1.0);
+        let face = (lift > 0.0).then(|| snapshot(self.target.image));
+        let radius = rect[3].min(rect[2]) * self.target.scale * 0.5;
+        let axis_start = edges[0] + radius;
+        let axis_end = (edges[2] - radius).max(axis_start);
+        let cy = (edges[1] + edges[3]) * 0.5;
+        for y in top..bottom {
+            for x in left..right {
+                let px = f64::from(x) + 0.5;
+                let py = f64::from(y) + 0.5;
+                let distance = rounded_sdf((px, py), edges, radius);
+                let coverage = (0.5 - distance).clamp(0.0, 1.0);
+                if coverage >= 1.0 && face.is_none() {
+                    continue;
+                }
+                let pixel = self.target.image.get_pixel_mut(x, y);
+                if let Some(layer) = &face
+                    && coverage > 0.0
+                    && distance > -radius * 0.55
+                {
+                    let edge = (1.0 + distance / (radius * 0.55)).clamp(0.0, 1.0);
+                    let bend = lift * 0.24 * edge * edge * (3.0 - 2.0 * edge);
+                    let dx = (px.clamp(axis_start, axis_end) - px) * bend;
+                    let dy = (cy - py) * bend;
+                    let u = (px - f64::from(left) + dx) / f64::from(layer.width());
+                    let v = (py - f64::from(top) + dy) / f64::from(layer.height());
+                    let ([r, g, b], alpha) =
+                        crate::shell_icon_cache::sample_rgba_bilinear(layer, u, v);
+                    *pixel = image::Rgba([r, g, b, byte(alpha * 255.0)]);
+                }
+                if coverage < 1.0 {
+                    let old = behind.get_pixel(x - left, y - top);
+                    for channel in 0..4 {
+                        pixel[channel] = byte(
+                            f64::from(old[channel]) * (1.0 - coverage)
+                                + f64::from(pixel[channel]) * coverage,
+                        );
+                    }
+                }
+            }
+        }
+        self.glass_outline(rect, rect[3] * 0.5, [80; 3]);
+        Ok(())
     }
 
     pub fn glass_pill(&mut self, rect: Rect, radius: f64, (base, rim_opacity): (Color, f64)) {

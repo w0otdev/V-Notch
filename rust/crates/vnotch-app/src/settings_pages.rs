@@ -10,6 +10,10 @@ use vnotch_core::settings::NotchSettings;
 
 pub(super) const CARD_RADIUS: f64 = 18.0;
 
+pub(super) fn card_color() -> Color {
+    tint([8; 3], WHITE, 0.06)
+}
+
 const STAR_PATH: [[f64; 2]; 10] = [
     [12.0, 2.0],
     [15.09, 8.26],
@@ -317,7 +321,6 @@ impl Ui<'_> {
     pub(super) fn page_height(&self) -> f64 {
         match self.editor.section {
             Section::Devices => 406.0,
-            Section::Skins => 202.64,
             _ => 500.0,
         }
     }
@@ -326,7 +329,6 @@ impl Ui<'_> {
         let section = self.editor.section;
         match section {
             Section::Devices => self.devices(top),
-            Section::Skins => self.skins(top),
             _ => Ok(()),
         }
     }
@@ -467,44 +469,8 @@ impl Ui<'_> {
         Ok(height)
     }
 
-    pub(super) fn glass_page_animated(
-        &mut self,
-        top: f64,
-        pose: (f64, f64, f64),
-        is_glass: bool,
-    ) -> Result<f64> {
-        let (stretch, opacity, slide_y) = pose;
-        if stretch >= 1.0 && opacity >= 1.0 && slide_y.abs() <= f64::EPSILON && is_glass {
-            return self.glass_page(top);
-        }
-        let first = self.hits.len();
-        let mut measured = 202.64;
-        self.draw_scaled_layer(
-            (228.0, top, 604.0, 1420.0),
-            (202.64 + 1217.36 * stretch, opacity, slide_y),
-            |ui| {
-                measured = ui.glass_page(top)?;
-                Ok(())
-            },
-        )?;
-        if !is_glass {
-            self.hits.truncate(first);
-        }
-        Ok(202.64 + (measured - 202.64) * stretch)
-    }
-
     fn skins(&mut self, top: f64) -> Result<()> {
-        let width = if self.editor.searching()
-            || self
-                .editor
-                .data
-                .notch_style
-                .eq_ignore_ascii_case("liquidglass")
-        {
-            self.control_right - 254.0
-        } else {
-            568.0
-        };
+        let width = self.control_right - 254.0;
         self.text("settings.skin", 254.0, top + 38.0, width, 14.0, TEXT)?;
         self.experimental("settings.skin", top + 36.0, 822.0)?;
         let h = self.wrapped("settings.skin.hint", 254.0, top + 61.0, width, 12.0, 18.0)?;
@@ -1783,50 +1749,66 @@ impl Ui<'_> {
         Ok(y - top + 131.0)
     }
 
+    fn grouped_flag(
+        &mut self,
+        key: &str,
+        field: Flag,
+        x: f64,
+        y: f64,
+        divider: bool,
+    ) -> Result<f64> {
+        let right = 812.2;
+        let width = right - x - 80.0;
+        let title = self.wrap_lines(&self.locale.get(key), width, 15.5)?;
+        let hint = self.wrap_lines(&self.locale.get(&format!("{key}.hint")), width, 12.5)?;
+        let title_height = crate::canvas::layout_count(title.len()) * 19.0;
+        let height =
+            26.0 + (title_height + 3.0 + crate::canvas::layout_count(hint.len()) * 16.0).max(34.0);
+        self.component(y, height, |ui| {
+            if divider {
+                ui.canvas
+                    .fill([x, y, right - x, 1.0], 0.0, tint(ui.card_fill, WHITE, 0.08));
+            }
+            if title.len() == 1 {
+                ui.text(key, x, y + 22.5, width, 15.5, WHITE)?;
+            } else {
+                ui.draw_colored_lines(&title, (x, y + 22.5), (15.5, 19.0), WHITE)?;
+            }
+            ui.draw_lines(&hint, (x, y + 24.0 + title_height), 12.5, 16.0)?;
+            ui.switch(
+                key,
+                right - 30.0,
+                y + height * 0.5,
+                (field.read)(&ui.editor.data),
+            )?;
+            ui.hits
+                .push(([x, y, right - x, height], Action::Toggle(field.write)));
+            Ok(height)
+        })
+    }
+
     pub(super) fn behavior(&mut self, top: f64) -> Result<f64> {
         self.card(top, self.card_height - bottom_space(Section::Behavior));
-        let mut y = top + 43.0;
+        let mut y = top;
         for &(key, field) in rows(Section::Behavior) {
-            self.flag(key, 254.0, y, field)?;
-            let height = self.wrapped(
-                &format!("{key}.hint"),
-                254.0,
-                y + if key == "settings.interactionSounds" {
-                    34.0
-                } else {
-                    32.0
-                },
-                551.0,
-                12.0,
-                18.0,
-            )?;
-            y += 72.0 + height;
+            y += self.grouped_flag(key, field, 247.0, y, y > top)?;
             let data = &self.editor.data;
             match key {
                 "settings.interactionSounds" => {
-                    y += 24.0
-                        + self.child_slider(
-                            Slider::Volume,
-                            y - 30.0,
-                            data.enable_interaction_sounds,
-                        )?;
+                    y +=
+                        self.child_slider(Slider::Volume, y, data.enable_interaction_sounds)? + 13.0
                 }
                 "settings.hoverExpand" => {
-                    y += 42.0
-                        + self.child_slider(Slider::Hover, y - 12.0, data.enable_hover_expand)?;
+                    y += self.child_slider(Slider::Hover, y, data.enable_hover_expand)? + 13.0
                 }
                 "settings.idleAutoHide" => {
-                    y += 42.0
-                        + self.child_slider(
-                            Slider::IdleDelay,
-                            y - 12.0,
-                            data.enable_idle_auto_hide,
-                        )?;
+                    y += self.child_slider(Slider::IdleDelay, y, data.enable_idle_auto_hide)? + 13.0
                 }
-                "settings.systemNotify" => y += self.notification_options(y + 2.0)?,
+                "settings.systemNotify" => y += self.notification_options(y + 18.0)? + 18.0,
                 _ => {}
             }
         }
+        y += 32.0;
         self.component(y - 19.4, 20.0, |ui| {
             ui.canvas.menu_text(
                 &ui.locale.get("settings.clipboardHotkey"),
@@ -1923,12 +1905,7 @@ impl Ui<'_> {
 
     pub(super) fn card(&mut self, top: f64, height: f64) {
         self.canvas
-            .fill([229.0, top, 601.2, height], CARD_RADIUS, [22; 3]);
-        self.canvas.fill(
-            [230.0, top + 1.0, 599.2, height - 2.0],
-            CARD_RADIUS - 1.0,
-            self.card_fill,
-        );
+            .fill([229.0, top, 601.2, height], CARD_RADIUS, self.card_fill);
     }
 
     pub(super) fn system(&mut self, top: f64) -> Result<f64> {
@@ -2079,7 +2056,7 @@ impl Ui<'_> {
         );
         self.component(top + 21.0, 36.0, |ui| {
             ui.text(options[0].0, 269.0, top + 40.8, 455.0, 14.0, TEXT)?;
-            ui.switch(options[0].0, 764.2, top + 39.0, local);
+            ui.switch(options[0].0, 760.2, top + 39.0, local)?;
             ui.hits.push((
                 [269.0, top + 21.0, 521.2, 36.0],
                 Action::Toggle(options[0].1.write),
@@ -2293,7 +2270,7 @@ impl Ui<'_> {
                 14.0,
                 TEXT,
             )?;
-            ui.switch("settings.enableSpotifyCanvas", 779.2, y + 30.0, enabled);
+            ui.switch("settings.enableSpotifyCanvas", 775.2, y + 30.0, enabled)?;
             if canvas_available {
                 ui.hits
                     .push(([282.0, y + 12.0, 523.2, 36.0], Action::Canvas));
@@ -2778,6 +2755,36 @@ impl Ui<'_> {
     ) -> Result<()> {
         let (options, selected) = kind.options(self.editor, self.locale);
         let [x, y, w, h] = bounds;
+        if matches!(
+            kind,
+            Choice::Idle | Choice::ClockStyle | Choice::Skin | Choice::Opening | Choice::Provider
+        ) && (2..=4).contains(&options.len())
+            && let Some(index) = selected
+        {
+            let mut width = 100.0;
+            for label in &options {
+                width = f64::max(
+                    width,
+                    self.canvas.font.label(label, 12.8)?.advance / self.canvas.target.scale + 24.0,
+                );
+            }
+            width *= crate::canvas::layout_count(options.len());
+            if width <= w {
+                let first = self.hits.len();
+                let opacity = self.canvas.target.opacity;
+                if disabled {
+                    self.canvas.target.opacity *= 0.45;
+                }
+                let result = self.segmented(choice_key(kind), [x, y, w, h], &options, index, |i| {
+                    Action::Select(kind, i)
+                });
+                if disabled {
+                    self.hits.truncate(first);
+                    self.canvas.target.opacity = opacity;
+                }
+                return result;
+            }
+        }
         let value = selected
             .and_then(|idx| options.get(idx))
             .cloned()
@@ -2950,36 +2957,113 @@ impl Ui<'_> {
 
     fn toggle(&mut self, key: &str, x: f64, y: f64, checked: bool, action: Action) -> Result<()> {
         self.component(y - 18.0, 36.0, |ui| {
-            ui.text(key, x, y + 1.8, 730.0 - x, 14.0, TEXT)?;
-            ui.switch(key, ui.control_right - 26.0, y, checked);
+            ui.text(key, x, y + 1.8, ui.control_right - x - 80.0, 15.5, WHITE)?;
+            ui.switch(key, ui.control_right - 30.0, y, checked)?;
             ui.hits
                 .push(([x, y - 18.0, ui.control_right - x, 36.0], action));
             Ok(())
         })
     }
 
-    fn switch(&mut self, key: &str, x: f64, y: f64, checked: bool) {
-        use crate::canvas::tint;
+    fn switch(&mut self, key: &str, x: f64, y: f64, checked: bool) -> Result<()> {
         let center = (x, y + self.canvas.target.origin.1);
-        let ([offset, sx, sy, on], hover, focused) = self.feedback.switch(key, center, checked);
+        let ([offset, stretch, lift, on], hover, focused) =
+            self.feedback.switch(key, center, checked);
         if focused {
             self.canvas
-                .fill([x - 28.0, y - 15.0, 56.0, 30.0], 15.0, self.accent);
+                .fill([x - 32.0, y - 15.5, 64.0, 31.0], 15.5, self.accent);
             self.canvas
-                .fill([x - 26.5, y - 13.5, 53.0, 27.0], 13.5, self.card_fill);
+                .fill([x - 30.5, y - 14.0, 61.0, 28.0], 14.0, self.card_fill);
         }
-        let track = tint([46, 46, 50], WHITE, 20.0 / 255.0 * hover);
+        let track = tint(self.card_fill, WHITE, 0.21 + 0.05 * hover);
         self.canvas.fill(
-            [x - 26.0, y - 13.0, 52.0, 26.0],
-            13.0,
-            tint(track, self.accent, on),
+            [x - 30.0, y - 13.5, 60.0, 27.0],
+            13.5,
+            tint(track, [52, 199, 89], on),
         );
-        let thumb = x - 13.0 + offset;
-        self.canvas.fill(
-            [thumb - 11.0 * sx, y - 11.0 * sy, 22.0 * sx, 22.0 * sy],
-            11.0 * sy,
-            WHITE,
+        let width = (36.0 + 14.8 * lift) * stretch;
+        let height = (23.0 + 10.8 * lift) / stretch;
+        let knob = [
+            x - 10.0 + offset - width * 0.5,
+            y - height * 0.5,
+            width,
+            height,
+        ];
+        let opacity = self.canvas.target.opacity;
+        self.canvas.target.opacity *= 1.0 - 0.78 * lift.min(1.0);
+        self.canvas.glass_pill(knob, height * 0.5, (WHITE, 0.35));
+        self.canvas.target.opacity = opacity;
+        if lift > 0.0 {
+            self.canvas.target.opacity = opacity * lift.min(1.0);
+            let result = self.canvas.lens(knob, lift, |_| Ok(()));
+            self.canvas.target.opacity = opacity;
+            result?;
+        }
+        Ok(())
+    }
+
+    fn segmented(
+        &mut self,
+        key: &str,
+        bounds: Rect,
+        labels: &[String],
+        selected: usize,
+        action: impl Fn(usize) -> Action,
+    ) -> Result<()> {
+        use crate::canvas::layout_count;
+        let [x, y, width, h] = bounds;
+        let step = width / layout_count(labels.len());
+        let cy = y + h * 0.5;
+        let center = (x + width * 0.5, cy + self.canvas.target.origin.1);
+        let [offset, stretch, lift, _] = self.feedback.segment(
+            key,
+            center,
+            step,
+            width - step,
+            layout_count(selected) * step,
         );
+        let track = tint(self.card_fill, WHITE, 0.09);
+        self.canvas.fill([x, cy - 17.0, width, 34.0], 17.0, track);
+        let mut texts = Vec::with_capacity(labels.len());
+        for (i, label) in labels.iter().enumerate() {
+            let left = x + layout_count(i) * step;
+            let cx = left + step * 0.5;
+            let cell = [left, y, step, h];
+            self.hits.push((cell, action(i)));
+            let (hover, _, focused, _) =
+                self.feedback
+                    .choice(&format!("{key}.{i}"), (cx, center.1), selected == i);
+            if focused && self.feedback.segment_focus() {
+                self.canvas
+                    .glass_outline([left, cy - 17.0, step, 34.0], 17.0, TEXT);
+            }
+            let text = self.canvas.trimmed(label, step - 12.0, 12.8)?;
+            self.canvas
+                .label(&text, (cx, cy), (12.8, tint(MUTED, TEXT, hover)))?;
+            texts.push((text, cx));
+        }
+        let w = (step + lift * (step * 0.07 + 2.8)) * stretch;
+        let rest = 34.0
+            - 2.0 * (0.5 * self.canvas.target.scale).round().max(1.0) / self.canvas.target.scale;
+        let height = (rest + lift * (44.36 - rest)) / stretch;
+        let lens = [
+            x + step * 0.5 + offset - w * 0.5,
+            cy - height * 0.5,
+            w,
+            height,
+        ];
+        let face = tint(track, WHITE, 0.145 * (1.0 - lift.min(1.0)));
+        let size = 12.8 + 1.92 * f32::from(crate::render::byte(lift.min(1.0) * 255.0)) / 255.0;
+        self.canvas.lens(lens, lift, |canvas| {
+            canvas.fill(lens, height * 0.5, face);
+            for (text, cx) in texts {
+                if (cx - lens[0] - w * 0.5).abs() < (w + step) * 0.5 {
+                    canvas.label(&text, (cx, cy), (size, WHITE))?;
+                    canvas.label(&text, (cx + 0.3, cy), (size, WHITE))?;
+                }
+            }
+            Ok(())
+        })
     }
 
     pub(super) fn appearance(&mut self, start: f64) -> Result<f64> {
@@ -3094,13 +3178,46 @@ impl Ui<'_> {
             (Choice::Expanded, "settings.expandedWidget"),
             (Choice::ClockStyle, "settings.clockPageStyle"),
         ] {
-            self.text(key, 254.0, y + 13.0, 551.2, 14.0, TEXT)?;
             let hint = self
                 .locale
                 .get(&format!("{key}.hint"))
                 .replace("{0}", &self.locale.get("settings.nav.system"))
                 .replace("{1}", &self.locale.get("settings.nav.privacy"));
-            y += 42.0 + self.wrap_value(&hint, 254.0, y + 35.0, 551.2, 12.0, 18.0)?;
+            if kind == Choice::ClockStyle {
+                let (labels, selected) = kind.options(self.editor, self.locale);
+                let mut fits = true;
+                for label in &labels {
+                    fits &= self.canvas.font.label(label, 12.8)?.advance / self.canvas.target.scale
+                        <= 88.0;
+                }
+                if fits && let Some(index) = selected {
+                    let title = self.wrap_lines(&self.locale.get(key), 245.2, 15.5)?;
+                    let lines = self.wrap_lines(&hint, 245.2, 12.5)?;
+                    let title_height = crate::canvas::layout_count(title.len()) * 19.0;
+                    let height =
+                        29.0 + title_height + crate::canvas::layout_count(lines.len()) * 16.0;
+                    self.component(y, height, |ui| {
+                        ui.canvas.fill(
+                            [247.0, y, 565.2, 1.0],
+                            0.0,
+                            tint(ui.card_fill, WHITE, 0.08),
+                        );
+                        ui.draw_colored_lines(&title, (247.0, y + 22.5), (15.5, 19.0), WHITE)?;
+                        ui.draw_lines(&lines, (247.0, y + 24.0 + title_height), 12.5, 16.0)?;
+                        ui.segmented(
+                            choice_key(kind),
+                            [512.2, y + height * 0.5 - 17.0, 300.0, 34.0],
+                            &labels,
+                            index,
+                            |i| Action::Select(kind, i),
+                        )
+                    })?;
+                    y += height;
+                    continue;
+                }
+            }
+            self.text(key, 254.0, y + 13.0, 551.2, 15.5, WHITE)?;
+            y += 42.0 + self.wrap_value(&hint, 254.0, y + 35.0, 551.2, 12.5, 18.0)?;
             self.combo([254.0, y, 551.2, 44.0], kind)?;
             y += 44.0;
             if kind == Choice::Idle {
@@ -3135,10 +3252,7 @@ impl Ui<'_> {
                     );
                 self.branch(282.0, y + 18.0, 26.0);
             }
-            self.flag(key, x, y + 18.0, field)?;
-            y += 40.0
-                + self.wrapped(&format!("{key}.hint"), x, y + 49.0, 805.2 - x, 12.0, 18.0)?
-                + 28.0;
+            y += self.grouped_flag(key, field, x, y, true)?;
             if disabled {
                 self.hits.truncate(hit_start);
             }
@@ -3220,7 +3334,7 @@ impl Ui<'_> {
             if i == 0 {
                 ui.canvas.target.opacity *= 0.45;
             }
-            ui.switch(labels[i], 301.0, ry, checked);
+            ui.switch(labels[i], 301.0, ry, checked)?;
             ui.canvas.target.opacity = opacity;
             if i != 0 {
                 let toggle_w = (ui.control_right - 58.0 - 270.0).max(62.0);
@@ -3779,7 +3893,7 @@ impl Ui<'_> {
             }
             let (label, field) = CONTROL_FLAGS[i];
             ui.text(label, 295.0, ry + 1.8, 360.0, 14.0, TEXT)?;
-            ui.switch(label, 700.2, ry, (field.read)(d));
+            ui.switch(label, 697.0, ry, (field.read)(d))?;
             ui.hits
                 .push(([295.0, ry - 18.0, 432.0, 36.0], Action::Toggle(field.write)));
             ui.canvas.fill([255.0, ry - 15.0, 34.0, 30.0], 6.0, [20; 3]);
@@ -3957,7 +4071,7 @@ impl Ui<'_> {
             self.component(y - 18.0, 36.0, |ui| {
                 ui.canvas
                     .left(name, (282.0, y + 2.0, 430.0), (14.0, TEXT))?;
-                ui.switch(name, 779.2, y, checked);
+                ui.switch(name, 775.2, y, checked)?;
                 if d.enable_ai_usage_monitoring {
                     ui.hits
                         .push(([282.0, y - 18.0, 523.0, 36.0], Action::Toggle(field.write)));
@@ -4187,8 +4301,8 @@ impl Ui<'_> {
     fn usage_flag(&mut self, key: &str, field: Flag, x: f64, y: f64) -> Result<()> {
         self.component(y - 18.0, 36.0, |ui| {
             let right = ui.control_right;
-            ui.text(key, x, y + 1.8, right - x - 64.0, 14.0, TEXT)?;
-            ui.switch(key, right - 26.0, y, (field.read)(&ui.editor.data));
+            ui.text(key, x, y + 1.8, right - x - 80.0, 14.0, TEXT)?;
+            ui.switch(key, right - 30.0, y, (field.read)(&ui.editor.data))?;
             ui.hits
                 .push(([x, y - 18.0, right - x, 36.0], Action::Toggle(field.write)));
             Ok(())
@@ -4204,6 +4318,29 @@ impl Ui<'_> {
         mut y: f64,
     ) -> Result<f64> {
         let width = self.control_right - x;
+        let names = labels.map(|key| {
+            if key.starts_with("aiUsage.") {
+                self.locale.get(key)
+            } else {
+                key.to_owned()
+            }
+        });
+        let mut fits = true;
+        for name in &names {
+            fits &= self.canvas.font.label(name, 12.8)?.advance / self.canvas.target.scale + 12.0
+                <= width * 0.5;
+        }
+        if fits {
+            self.text(title, x, y, width, 15.5, TEXT)?;
+            let inverted = title == "aiUsage.palette";
+            let selected = usize::from((field.read)(&self.editor.data) != inverted);
+            self.component(y + 16.0, 44.0, |ui| {
+                ui.segmented(title, [x, y + 16.0, width, 44.0], &names, selected, |i| {
+                    Action::Choose(field.write, (i == 1) != inverted)
+                })
+            })?;
+            return Ok(y + 86.0);
+        }
         let title_y = y;
         self.text(title, x, y, width, 14.0, TEXT)?;
         y += 16.0;

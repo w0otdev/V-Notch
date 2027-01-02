@@ -16,7 +16,12 @@ impl Ui<'_> {
         clippy::too_many_lines,
         reason = "Measure the translated tree once before placing its switches and sliders"
     )]
-    pub(in crate::settings_view) fn glass_page(&mut self, top: f64) -> Result<f64> {
+    pub(in crate::settings_view) fn glass_page(
+        &mut self,
+        top: f64,
+        reveal: f64,
+        enabled: bool,
+    ) -> Result<f64> {
         let width = self.control_right - 282.0;
         let hint = self.wrap_lines(&self.locale.get("settings.skin.hint"), width + 28.0, 12.0)?;
         let warning = self.locale.get("settings.skin.warning");
@@ -28,6 +33,12 @@ impl Ui<'_> {
             + 141.0
             + lines_height(&hint, 18.0)?
             + f64::from(u32::try_from(warning_lines.len())?) * 14.32;
+        let collapsed = (tree - top + 10.0).max(202.64);
+        if reveal <= 0.0 {
+            self.card(top, collapsed);
+            self.skins(top)?;
+            return Ok(collapsed);
+        }
         let advanced = self.wrap_lines(
             &self.locale.get("settings.glass.advancedWarning"),
             width - 4.0,
@@ -60,10 +71,21 @@ impl Ui<'_> {
         let sliders = warning_y + 28.0 + extra_height;
         // The bevel row has four DIP less bottom margin than the other rows.
         let last = sliders + f64::from(u32::try_from(FIELDS.len() - 1)?) * 98.0 - 4.0;
-        let height = last + 111.0 - top;
+        let height = crate::motion::mix(collapsed, last + 111.0 - top, reveal);
         self.card(top, height);
         self.skins(top)?;
 
+        let first = self.hits.len();
+        let clip = self.canvas.target.clip;
+        let opacity = self.canvas.target.opacity;
+        let bottom = top + height - super::CARD_RADIUS;
+        self.canvas.target.clip.bottom = clip
+            .bottom
+            .min(crate::canvas::pixel_bound(
+                (bottom + self.canvas.target.origin.1) * self.canvas.target.scale,
+            ))
+            .max(clip.top);
+        self.canvas.target.opacity *= reveal;
         self.branch(282.0, tree + 22.0, 22.0);
         self.text(
             "settings.glass.preset",
@@ -93,7 +115,16 @@ impl Ui<'_> {
             y += 13.72;
         }
         self.glass_sliders(sliders, ultimate_y - 1.0)?;
-        Ok(height + 16.0)
+        self.canvas.target.clip = clip;
+        self.canvas.target.opacity = opacity;
+        if !enabled {
+            self.hits.truncate(first);
+        } else if reveal < 1.0 {
+            for (rect, _) in &mut self.hits[first..] {
+                rect[3] = rect[3].min((bottom - rect[1]).max(0.0));
+            }
+        }
+        Ok(height + 16.0 * reveal)
     }
 
     pub(super) fn ultimate_gpu(&mut self, x: f64, y: f64) -> Result<()> {
