@@ -1378,6 +1378,8 @@ fn notes_window_routes_navigation_input_search_delete_and_reminders() -> Result<
     assert!(host.present_note_reminder(6120.)?);
     assert!(host.view.notes.next_reminder().is_none());
     assert!(host.view.notification.is_some());
+    assert!(!host.present_notification(&Default::default(), 6200., 6200)?);
+    assert!(host.notifications.deferred.is_some());
     notes_type(&mut host, 6940, "\r")?;
     notes_frame(&mut host, 7700, "reopened")?;
     assert_eq!(host.view.target(), NotchView::Notes);

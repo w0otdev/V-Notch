@@ -1125,6 +1125,8 @@
   "notes.limit": "Limite atteinte. Aucun ajout.",
   "notes.loading": "Ouverture des notes…",
   "notes.openError": "Ouverture impossible. Réessayez.",
+  "notes.title": "Titre",
+  "notes.conflict": "Fichier modifié. Réessayer crée une copie et enregistre vos modifications.",
   "notes.saveError": "Échec de l’enregistrement. Réessayez.",
   "notes.due": "Rappel de note. Cliquez pour l’ouvrir.",
   "nav.aiUsage": "Abonnements IA",

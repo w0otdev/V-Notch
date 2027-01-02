@@ -1125,6 +1125,8 @@
   "notes.limit": "Limite atingido. Nada adicionado.",
   "notes.loading": "Abrindo notas…",
   "notes.openError": "Não foi possível abrir as notas. Tente novamente.",
+  "notes.title": "Título",
+  "notes.conflict": "Arquivo alterado. Tentar de novo cria uma cópia e salva as edições.",
   "notes.saveError": "Falha ao salvar. Tente novamente.",
   "notes.due": "Hora do lembrete. Clique para abrir a nota.",
   "nav.aiUsage": "Assinaturas de IA",

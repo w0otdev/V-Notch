@@ -1125,6 +1125,8 @@
   "notes.limit": "上限に達したため追加できません。",
   "notes.loading": "メモを開いています…",
   "notes.openError": "メモを開けません。再試行してください。",
+  "notes.title": "タイトル",
+  "notes.conflict": "ファイルが変更されました。再試行するとバックアップ後に編集内容を保存します。",
   "notes.saveError": "未保存です。閉じる前に再試行してください。",
   "notes.due": "通知の時間です。クリックしてメモを開きます。",
   "nav.aiUsage": "AI サブスクリプション",

@@ -1125,6 +1125,8 @@
   "notes.limit": "Đã đạt giới hạn, chưa thêm nội dung.",
   "notes.loading": "Đang mở ghi chú…",
   "notes.openError": "Không mở được ghi chú. Hãy thử lại.",
+  "notes.title": "Tiêu đề",
+  "notes.conflict": "Tệp đã thay đổi. Thử lại để sao lưu tệp và lưu chỉnh sửa.",
   "notes.saveError": "Chưa lưu. Hãy thử lại trước khi đóng.",
   "notes.due": "Đến giờ nhắc. Nhấn để mở ghi chú.",
   "nav.aiUsage": "Gói đăng ký AI",

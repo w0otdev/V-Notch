@@ -1125,6 +1125,8 @@
   "notes.limit": "Osiągnięto limit. Nic nie dodano.",
   "notes.loading": "Otwieranie notatek…",
   "notes.openError": "Nie można otworzyć notatek. Spróbuj ponownie.",
+  "notes.title": "Tytuł",
+  "notes.conflict": "Plik zmieniony. Ponów, aby utworzyć kopię i zapisać zmiany.",
   "notes.saveError": "Nie zapisano. Spróbuj ponownie.",
   "notes.due": "Czas na przypomnienie. Kliknij, aby otworzyć notatkę.",
   "nav.aiUsage": "Subskrypcje AI",

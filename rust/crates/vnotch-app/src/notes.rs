@@ -90,6 +90,156 @@ mod tests {
     }
 
     #[test]
+    fn title_and_body_are_independent_and_open_at_the_end() {
+        let mut notes = opened();
+        notes.activate(Hit::New, 0.);
+        notes.activate(Hit::Field(Field::Title), 1.);
+        notes.insert("Đi chợ", 2.);
+        assert_eq!(notes.body(), "");
+        notes.activate(Hit::Field(Field::Body), 3.);
+        notes.insert("Cà chua", 4.);
+        notes.activate(Hit::Field(Field::Search), 5.);
+        notes.insert("CHỢ", 6.);
+        assert_eq!(notes.visible, [0]);
+        notes.activate(Hit::Row(0), 7.);
+        assert_eq!(notes.field.caret, notes.body().len());
+        notes.insert(" 🍅", 8.);
+        assert_eq!(notes.body(), "Cà chua 🍅");
+        assert_eq!(notes.text(Field::Title), "Đi chợ");
+        notes.activate(Hit::Field(Field::Title), 9.);
+        notes.select_all(10.);
+        notes.insert("  ", 11.);
+        assert_eq!(notes.book.notes[0].display_title("Untitled"), "Untitled");
+        assert_eq!(
+            notes.book.notes[0].display_title("Không có tiêu đề"),
+            "Không có tiêu đề"
+        );
+    }
+
+    #[test]
+    fn editing_an_untitled_note_keeps_the_displayed_name_until_replaced() {
+        let mut notes = opened();
+        notes.untitled_label = "Không có tiêu đề".into();
+        notes.activate(Hit::Field(Field::Body), 0.);
+        notes.insert("Nội dung", 1.);
+        notes.activate(Hit::Field(Field::Title), 2.);
+        assert_eq!(notes.selected_text(), "Không có tiêu đề");
+        notes.blur(3.);
+        assert!(notes.book.notes[0].title.is_empty());
+        notes.activate(Hit::Field(Field::Title), 4.);
+        notes.insert("Đi chợ", 5.);
+        notes.activate(Hit::Field(Field::Body), 6.);
+        notes.activate(Hit::Field(Field::Title), 7.);
+        notes.place("Đi".len(), false, 8.);
+        notes.insert(" ra", 9.);
+        assert_eq!(notes.text(Field::Title), "Đi ra chợ");
+        notes.escape(10.);
+        assert_eq!(notes.text(Field::Title), "Đi chợ");
+        assert_eq!(notes.body(), "Nội dung");
+    }
+
+    #[test]
+    fn undo_and_caret_follow_the_edited_field_and_note() {
+        let mut notes = opened();
+        notes.activate(Hit::Field(Field::Title), 0.);
+        notes.insert("Công việc", 1.);
+        notes.activate(Hit::Field(Field::Body), 2.);
+        notes.insert("A🌱B", 3.);
+        notes.place(1, false, 4.);
+        notes.insert("đ", 5.);
+        notes.activate(Hit::Field(Field::Title), 6.);
+        notes.insert(" mới", 7.);
+        notes.history_step(false, 8.);
+        assert_eq!(notes.text(Field::Title), "Công việc");
+        notes.activate(Hit::Field(Field::Body), 9.);
+        assert_eq!(notes.field.caret, "Ađ".len());
+        notes.history_step(false, 10.);
+        assert_eq!(notes.body(), "A🌱B");
+        assert_eq!(notes.field.caret, 1);
+        notes.history_step(true, 11.);
+        assert_eq!(notes.body(), "Ađ🌱B");
+        notes.activate(Hit::New, 12.);
+        notes.insert("Khác", 13.);
+        notes.activate(Hit::Row(1), 14.);
+        assert_eq!(notes.field.caret, "Ađ".len());
+        notes.history_step(false, 15.);
+        assert_eq!(notes.body(), "Ađ🌱B");
+        notes.activate(Hit::Delete, 16.);
+        notes.activate(Hit::Confirm, 17.);
+        assert!(notes.selected.is_none());
+    }
+
+    #[test]
+    fn rejected_new_note_does_not_replace_the_old_selection() {
+        let mut notes = opened();
+        for _ in 0..MAX_NOTES {
+            notes.activate(Hit::New, 0.);
+            notes.insert("old", 1.);
+        }
+        notes.select_all(2.);
+        notes.activate(Hit::New, 3.);
+        notes.insert("new", 4.);
+        assert_eq!(notes.body(), "old");
+        assert_eq!(notes.error, Some("notes.limit"));
+    }
+
+    #[test]
+    fn cancelling_or_undoing_the_first_edit_returns_to_a_draft() {
+        let mut notes = opened();
+        notes.activate(Hit::Field(Field::Title), 0.);
+        notes.insert("title", 1.);
+        notes.escape(2.);
+        assert!(notes.book.notes.is_empty());
+        notes.activate(Hit::Field(Field::Body), 3.);
+        notes.insert("body", 4.);
+        notes.history_step(false, 5.);
+        assert!(notes.book.notes.is_empty());
+        notes.history_step(true, 6.);
+        assert_eq!(notes.body(), "body");
+        notes.leave(7.);
+        notes.activate(Hit::Row(0), 8.);
+        notes.select_all(9.);
+        notes.erase(true, Modifiers::default(), 10.);
+        assert_eq!(notes.book.notes.len(), 1);
+    }
+
+    #[test]
+    fn invalid_reminder_is_discarded_on_blur_and_old_schedule_can_be_cancelled() {
+        let mut notes = opened();
+        notes.activate(Hit::New, 0.);
+        notes.insert("body", 1.);
+        notes.book.notes[0].reminder = Some(123);
+        notes.activate(Hit::Field(Field::Reminder), 2.);
+        notes.insert("25:00", 3.);
+        notes.activate(Hit::Remind, 4.);
+        assert_eq!(notes.error, Some("notes.invalidTime"));
+        notes.blur(5.);
+        assert_eq!(notes.text(Field::Reminder), "");
+        assert_eq!(notes.next_reminder(), Some(123));
+        notes.activate(Hit::ClearReminder, 6.);
+        assert_eq!(notes.next_reminder(), None);
+    }
+
+    #[test]
+    fn group_name_cannot_shadow_a_translated_filter() {
+        let mut notes = opened();
+        notes.all_label = "All".into();
+        notes.activate(Hit::AddGroup, 0.);
+        notes.insert("Alle", 1.);
+        notes.activate(Hit::Confirm, 2.);
+        assert!(notes.book.groups.is_empty());
+    }
+
+    #[test]
+    fn legacy_notes_keep_their_full_body() {
+        let note: Note =
+            serde_json::from_str(r#"{"group":null,"text":"Đi chợ","modified":1,"reminder":null}"#)
+                .unwrap();
+        assert_eq!(note.text, "Đi chợ");
+        assert_eq!(note.display_title("Untitled"), "Untitled");
+    }
+
+    #[test]
     fn invalid_or_zero_times_never_schedule_and_past_hours_roll_forward() {
         let now = 1_735_732_800;
         assert_eq!(parse_reminder("in 10m", now), Some(now + 600));
@@ -177,6 +327,7 @@ mod tests {
         for due in [20, 10, 10] {
             notes.book.notes.push(Note {
                 group: None,
+                title: String::new(),
                 text: String::new(),
                 modified: 0,
                 reminder: Some(due),
@@ -227,6 +378,7 @@ use std::time::Duration;
 use zeroize::{Zeroize, Zeroizing};
 
 const MAX_NOTES: usize = 256;
+const MAX_TITLE: usize = 256;
 const MAX_BODY: usize = 16 * 1024;
 const MAX_GROUPS: usize = 32;
 const MAX_NAME: usize = 96;
@@ -236,13 +388,33 @@ const SAVE_DELAY: f64 = 350.0;
 #[serde(deny_unknown_fields)]
 pub struct Note {
     pub group: Option<usize>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
     pub text: String,
     pub modified: i64,
     pub reminder: Option<i64>,
 }
 
+impl Note {
+    pub fn display_title<'a>(&'a self, fallback: &'a str) -> &'a str {
+        let title = self.title.trim();
+        if title.is_empty() { fallback } else { title }
+    }
+
+    pub fn excerpt(&self) -> &str {
+        let line = self
+            .text
+            .lines()
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .unwrap_or_default();
+        &line[..line.floor_char_boundary(line.len().min(MAX_TITLE))]
+    }
+}
+
 impl Drop for Note {
     fn drop(&mut self) {
+        self.title.zeroize();
         self.text.zeroize();
     }
 }
@@ -279,6 +451,8 @@ impl Book {
         }
         for note in &self.notes {
             if note.group.is_some_and(|index| index >= self.groups.len())
+                || note.title.len() > MAX_TITLE
+                || note.title.chars().any(char::is_control)
                 || note.text.len() > MAX_BODY
                 || note
                     .text
@@ -299,9 +473,10 @@ impl Book {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Field {
     Search,
+    Reminder,
     Group,
     Body,
-    Reminder,
+    Title,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -311,11 +486,11 @@ pub enum Hit {
     AddGroup,
     Group(Option<usize>),
     Row(usize),
-    Remind,
-    ClearReminder,
     Delete,
     Confirm,
     Cancel,
+    Remind,
+    ClearReminder,
     ClearSearch,
     Retry,
 }
@@ -336,22 +511,69 @@ impl Default for Feedback {
     }
 }
 
+struct Edit {
+    text: Zeroizing<String>,
+    caret: usize,
+    anchor: Option<usize>,
+    at_wrap_end: bool,
+}
+
+#[derive(Default)]
+struct History {
+    undo: Vec<Edit>,
+    redo: Vec<Edit>,
+}
+
+impl History {
+    fn record(&mut self, edit: Edit) {
+        if self.undo.len() >= 64 {
+            self.undo.remove(0);
+        }
+        self.undo.push(edit);
+        self.redo.clear();
+    }
+}
+
 #[derive(Default)]
 pub struct Persistence {
     pub ready: bool,
     pub failed: bool,
+    pub conflict: bool,
     store: Option<Store>,
     dirty_at: Option<f64>,
     busy: bool,
+    retry: bool,
+}
+
+struct ReadingPosition {
+    caret: usize,
+    at_wrap_end: bool,
+    scroll: f64,
 }
 
 #[derive(Default)]
 pub struct Editor {
+    positions: Vec<Option<ReadingPosition>>,
+    title_seed: Option<String>,
+    original_title: Option<(Zeroizing<String>, i64)>,
+    body_history: History,
+    title_history: History,
+    newly_created: bool,
     pub draft: bool,
     pub follow_caret: bool,
     pub at_wrap_end: bool,
     pub layout_revision: u64,
     pub body_scroll: ValueTween,
+}
+
+impl Editor {
+    fn history(&mut self, field: Field) -> Option<&mut History> {
+        match field {
+            Field::Body => Some(&mut self.body_history),
+            Field::Title => Some(&mut self.title_history),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -364,6 +586,7 @@ pub struct Notes {
     pub selected: Option<usize>,
     pub group: Option<usize>,
     pub all_label: String,
+    pub untitled_label: String,
     pub focus: Option<Field>,
     pub field: TextField,
     pub pending_char: Option<u16>,
@@ -449,6 +672,22 @@ fn parse_reminder(value: &str, now: i64) -> Option<i64> {
     now.checked_add(seconds)
 }
 
+fn reserved_group(name: &str) -> bool {
+    static LABELS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let labels = LABELS.get_or_init(|| {
+        let locale = vnotch_core::i18n::LocaleService::new(&[]);
+        locale
+            .available_languages()
+            .into_iter()
+            .map(|entry| {
+                locale.set_language(&entry.code);
+                locale.get("notes.all").to_lowercase()
+            })
+            .collect()
+    });
+    labels.contains(&name.to_lowercase())
+}
+
 impl Notes {
     #[cfg(test)]
     pub(crate) fn open_for_test(profile: &std::path::Path) -> crate::Result<Self> {
@@ -494,11 +733,13 @@ impl Notes {
                 self.filter(now);
             }
             Reply::Saved => {
+                self.persistence.conflict = false;
                 self.persistence.failed = false;
             }
-            Reply::Failed => {
+            Reply::Failed | Reply::Conflict => {
+                self.persistence.conflict = matches!(reply, Reply::Conflict);
                 self.persistence.failed = true;
-                if self.confirming {
+                if self.confirming || self.focus == Some(Field::Reminder) {
                     self.blur(now);
                 }
             }
@@ -527,14 +768,15 @@ impl Notes {
                 .is_some_and(|deadline| deadline <= now)
         {
             self.persistence.dirty_at = None;
+            let retry = std::mem::take(&mut self.persistence.retry);
             self.persistence.busy = self
                 .persistence
                 .store
                 .as_ref()
-                .is_some_and(|store| store.save(&self.book));
+                .is_some_and(|store| store.save(&self.book, retry));
             if !self.persistence.busy {
                 self.persistence.failed = true;
-                if self.confirming {
+                if self.confirming || self.focus == Some(Field::Reminder) {
                     self.blur(now);
                 }
             }
@@ -586,11 +828,27 @@ impl Notes {
         if index < self.book.notes.len() {
             self.leave(now);
             self.select(Some(index), now);
-            self.list_scroll = ValueTween::snap(
-                crate::canvas::layout_count(index.min(self.visible.len().saturating_sub(4))),
-                Curve::AppleOut,
-            );
+            self.reveal_selection(crate::canvas::layout_count(index));
         }
+    }
+
+    fn reveal_selection(&mut self, offset: f64) {
+        let Some(slot) = self
+            .visible
+            .iter()
+            .position(|&id| Some(id) == self.selected)
+        else {
+            return;
+        };
+        let first = slot.saturating_sub(3);
+        let last = slot.min(self.visible.len().saturating_sub(4));
+        self.list_scroll = ValueTween::snap(
+            offset.clamp(
+                crate::canvas::layout_count(first),
+                crate::canvas::layout_count(last),
+            ),
+            Curve::AppleOut,
+        );
     }
 
     pub fn set_reduced(&mut self, reduced: bool) {
@@ -636,6 +894,7 @@ impl Notes {
         let active = match hit {
             Hit::Group(group) => self.group == group,
             Hit::Row(index) => self.selected == Some(index),
+            Hit::Field(Field::Reminder) if self.selected.is_none() => {}
             Hit::Field(field) => self.focus == Some(field),
             _ => false,
         };
@@ -713,6 +972,20 @@ impl Notes {
                 .set(0., now, if self.reduced { 0. } else { 180. });
         }
         if let Some(field) = self.focus.take() {
+            if field == Field::Body
+                && let Some(index) = self.selected
+            {
+                self.editor
+                    .positions
+                    .resize_with(self.book.notes.len(), || None);
+                self.editor.positions[index] = Some(ReadingPosition {
+                    caret: self.field.caret,
+                    at_wrap_end: self.editor.at_wrap_end,
+                    scroll: self.editor.body_scroll.value(f64::MAX),
+                });
+            }
+            self.editor.title_seed = None;
+            self.editor.original_title = None;
             self.feedback
                 .entry(Hit::Field(field))
                 .or_default()
@@ -723,6 +996,7 @@ impl Notes {
         self.editor.at_wrap_end = false;
         self.pending_char = None;
         self.confirming = false;
+        self.reminder.zeroize();
         self.group_name.zeroize();
         self.error = None;
     }
@@ -732,8 +1006,21 @@ impl Notes {
     }
 
     pub fn escape(&mut self, now: f64) {
-        if self.focus == Some(Field::Reminder) {
-            self.reminder.zeroize();
+        if self.confirming {
+            self.focus(Field::Body, now);
+            return;
+        }
+        if self.focus == Some(Field::Title)
+            && let Some(index) = self.selected
+            && let Some((mut title, modified)) = self.editor.original_title.take()
+            && self.book.notes[index].title != *title
+        {
+            let note = &mut self.book.notes[index];
+            std::mem::swap(&mut note.title, &mut title);
+            note.modified = modified;
+            self.editor.title_history = History::default();
+            self.restore_empty_draft(now);
+            self.changed(now);
         }
         if self.focus == Some(Field::Search) && !self.search.is_empty() {
             self.search.zeroize();
@@ -753,6 +1040,11 @@ impl Notes {
     pub fn text(&self, field: Field) -> &str {
         match field {
             Field::Body => self.body(),
+            Field::Title => self
+                .editor
+                .title_seed
+                .as_deref()
+                .unwrap_or_else(|| self.selected_note().map_or("", |note| note.title.as_str())),
             Field::Reminder => &self.reminder,
             Field::Search => &self.search,
             Field::Group => &self.group_name,
@@ -769,6 +1061,7 @@ impl Notes {
             .filter(|(_, note)| {
                 (self.group.is_none() || self.group == note.group)
                     && (query.is_empty()
+                        || Zeroizing::new(note.title.to_lowercase()).contains(query.as_str())
                         || Zeroizing::new(note.text.to_lowercase()).contains(query.as_str()))
             })
             .map(|(index, _)| index)
@@ -781,9 +1074,15 @@ impl Notes {
         }
         self.list_scroll = ValueTween::default();
         self.list_reveal = self.entrance(now);
+        self.reveal_selection(0.);
     }
 
     fn select(&mut self, index: Option<usize>, now: f64) {
+        if self.selected != index || self.editor.draft {
+            self.editor.newly_created = false;
+            self.editor.body_history = History::default();
+            self.editor.title_history = History::default();
+        }
         if let Some(old) = self.selected
             && let Some(row) = self.feedback.get_mut(&Hit::Row(old))
         {
@@ -791,9 +1090,11 @@ impl Notes {
         }
         self.selected = index;
         self.editor.draft = false;
-        self.reminder.zeroize();
         self.confirming = false;
-        self.editor.body_scroll = ValueTween::default();
+        let scroll = index
+            .and_then(|i| self.editor.positions.get(i)?.as_ref())
+            .map_or(0., |position| position.scroll);
+        self.editor.body_scroll = ValueTween::snap(scroll, Curve::AppleOut);
         self.editor.layout_revision = self.editor.layout_revision.wrapping_add(1);
         self.reveal = self.entrance(now);
         self.footer_reveal = self.reveal;
@@ -806,7 +1107,28 @@ impl Notes {
         if self.focus != Some(field) {
             self.blur(now);
             self.focus = Some(field);
+            if field == Field::Title
+                && let Some(index) = self.selected
+            {
+                let note = &self.book.notes[index];
+                self.editor.original_title =
+                    Some((Zeroizing::new(note.title.clone()), note.modified));
+                if note.title.trim().is_empty() && !self.untitled_label.is_empty() {
+                    self.editor.title_seed = Some(self.untitled_label.clone());
+                    self.field.anchor = Some(0);
+                }
+            }
             self.field.caret = self.text(field).len();
+            if field == Field::Body
+                && let Some(index) = self.selected
+                && let Some(Some(position)) = self.editor.positions.get(index)
+            {
+                self.field.caret = self
+                    .body()
+                    .floor_char_boundary(position.caret.min(self.body().len()));
+                self.editor.at_wrap_end = position.at_wrap_end;
+            }
+            self.editor.follow_caret = matches!(field, Field::Body | Field::Title);
             self.highlight(Hit::Field(field), now);
         }
     }
@@ -814,6 +1136,7 @@ impl Notes {
     pub fn activate(&mut self, hit: Hit, now: f64) {
         if hit == Hit::Retry && self.persistence.failed {
             if self.persistence.ready {
+                self.persistence.retry = self.persistence.conflict;
                 self.changed(now);
                 self.persistence.dirty_at = Some(now);
             } else {
@@ -826,7 +1149,14 @@ impl Notes {
         }
         self.error = None;
         match hit {
-            Hit::Field(Field::Body) if self.selected.is_none() && !self.editor.draft => {}
+            Hit::Field(field @ (Field::Body | Field::Title))
+                if self.selected.is_none() && !self.editor.draft =>
+            {
+                self.navigate(Hit::New, now);
+                if self.editor.draft {
+                    self.focus(field, now);
+                }
+            }
             Hit::Field(Field::Reminder) if self.selected.is_none() => {}
             Hit::Field(field) => self.focus(field, now),
             Hit::ClearSearch => {
@@ -854,7 +1184,10 @@ impl Notes {
                 self.focus(Field::Group, now);
                 self.group_reveal = self.entrance(now);
             }
-            Hit::AddGroup | Hit::New => self.error = Some("notes.limit"),
+            Hit::AddGroup | Hit::New => {
+                self.blur(now);
+                self.error = Some("notes.limit");
+            }
             Hit::Group(group) if group.is_none_or(|i| i < self.book.groups.len()) => {
                 self.blur(now);
                 self.feedback
@@ -866,10 +1199,11 @@ impl Notes {
                 self.filter(now);
             }
             Hit::Row(index) if self.visible.contains(&index) => {
-                self.blur(now);
-                self.select(Some(index), now);
+                if self.selected != Some(index) {
+                    self.blur(now);
+                    self.select(Some(index), now);
+                }
                 self.focus(Field::Body, now);
-                self.field.caret = 0;
             }
             _ => {}
         }
@@ -896,6 +1230,9 @@ impl Notes {
                 if let Some(index) = self.selected {
                     self.blur(now);
                     self.book.notes.remove(index);
+                    if index < self.editor.positions.len() {
+                        self.editor.positions.remove(index);
+                    }
                     self.feedback.retain(|hit, _| !matches!(hit, Hit::Row(_)));
                     self.select(None, now);
                     self.filter(now);
@@ -912,6 +1249,7 @@ impl Notes {
         let name = self.group_name.trim();
         if name.is_empty()
             || self.book.groups.len() >= MAX_GROUPS
+            || reserved_group(name)
             || std::iter::once(&self.all_label)
                 .chain(&self.book.groups)
                 .any(|used| used.to_lowercase() == name.to_lowercase())
@@ -947,15 +1285,9 @@ impl Notes {
 
     pub fn place(&mut self, byte: usize, extend: bool, now: f64) {
         if let Some(field) = self.focus {
-            let text = match field {
-                Field::Body => self
-                    .selected
-                    .map_or("", |idx| self.book.notes[idx].text.as_str()),
-                Field::Search => self.search.as_str(),
-                Field::Group => self.group_name.as_str(),
-                Field::Reminder => self.reminder.as_str(),
-            };
-            self.field.place(text, (byte, now), extend);
+            let mut cursor = std::mem::take(&mut self.field);
+            cursor.place(self.text(field), (byte, now), extend);
+            self.field = cursor;
             self.editor.at_wrap_end = false;
             self.editor.follow_caret = true;
         }
@@ -986,6 +1318,7 @@ impl Notes {
             let mut cursor = std::mem::take(&mut self.field);
             cursor.select_word(self.text(field), now);
             self.editor.at_wrap_end = false;
+            self.editor.follow_caret = true;
             self.field = cursor;
         }
     }
@@ -995,19 +1328,100 @@ impl Notes {
             .map_or("", |field| self.field.selected_text(self.text(field)))
     }
 
+    fn snapshot(&self, field: Field) -> Option<Edit> {
+        let note = self.selected_note()?;
+        let text = match field {
+            Field::Body => &note.text,
+            Field::Title => &note.title,
+            _ => return None,
+        };
+        Some(Edit {
+            text: Zeroizing::new(text.clone()),
+            caret: self.field.caret_pos(text),
+            anchor: self.field.anchor,
+            at_wrap_end: self.editor.at_wrap_end,
+        })
+    }
+
+    pub fn history_step(&mut self, redo: bool, now: f64) {
+        let Some(field) = self.focus else { return };
+        if redo
+            && self.editor.draft
+            && self
+                .editor
+                .history(field)
+                .is_some_and(|h| !h.redo.is_empty())
+        {
+            self.commit_draft(now);
+        }
+        let Some(current) = self.snapshot(field) else {
+            return;
+        };
+        let Some(history) = self.editor.history(field) else {
+            return;
+        };
+        let (from, to) = if redo {
+            (&mut history.redo, &mut history.undo)
+        } else {
+            (&mut history.undo, &mut history.redo)
+        };
+        let Some(mut edit) = from.pop() else { return };
+        to.push(current);
+        self.editor.title_seed = None;
+        if let Some(text) = self.buffer(field) {
+            std::mem::swap(text, &mut edit.text);
+            self.edited(field, None, now);
+            self.place(edit.caret, false, now);
+            self.field.anchor = edit.anchor;
+            self.editor.at_wrap_end = edit.at_wrap_end;
+            if !redo {
+                self.restore_empty_draft(now);
+            }
+        }
+    }
+
+    fn restore_empty_draft(&mut self, now: f64) {
+        if !self.editor.newly_created || self.selected != Some(0) {
+            return;
+        }
+        let note = &self.book.notes[0];
+        if !note.title.is_empty() || !note.text.is_empty() || note.reminder.is_some() {
+            return;
+        }
+        self.book.notes.remove(0);
+        self.editor.positions.remove(0);
+        self.feedback.retain(|hit, _| !matches!(hit, Hit::Row(_)));
+        self.selected = None;
+        self.editor.newly_created = false;
+        self.editor.draft = true;
+        self.editor.layout_revision = self.editor.layout_revision.wrapping_add(1);
+        self.filter(now);
+    }
+
     fn commit_draft(&mut self, now: f64) {
         self.search.zeroize();
+        self.editor.positions.insert(0, None);
         self.feedback.retain(|hit, _| !matches!(hit, Hit::Row(_)));
         self.book.notes.insert(
             0,
             Note {
                 group: self.group,
+                title: String::new(),
                 text: String::new(),
                 modified: unix_now(),
                 reminder: None,
             },
         );
+        let body_history = std::mem::take(&mut self.editor.body_history);
+        let title_history = std::mem::take(&mut self.editor.title_history);
         self.select(Some(0), now);
+        self.editor.body_history = body_history;
+        self.editor.title_history = title_history;
+        self.editor.newly_created = true;
+        if self.focus == Some(Field::Title) {
+            self.editor.original_title =
+                Some((Zeroizing::new(String::new()), self.book.notes[0].modified));
+        }
         self.filter(now);
     }
 
@@ -1034,6 +1448,7 @@ impl Notes {
         let Some(field) = self.focus else { return };
         let capacity = match field {
             Field::Body => MAX_BODY,
+            Field::Title => MAX_TITLE,
             Field::Group => MAX_NAME,
             _ => 256,
         };
@@ -1051,19 +1466,21 @@ impl Notes {
             self.error = Some("notes.limit");
             return;
         }
-        if field == Field::Body && self.editor.draft {
+        if matches!(field, Field::Body | Field::Title) && self.editor.draft {
             self.commit_draft(now);
         }
         let caret = range.start + clean.len();
+        let previous = self.snapshot(field);
         if let Some(text) = self.buffer(field) {
             text.replace_range(range, &clean);
             self.place(caret, false, now);
-            self.edited(field, now);
+            self.edited(field, previous, now);
         }
     }
 
     pub fn erase(&mut self, back: bool, mods: Modifiers, now: f64) {
         let Some(field) = self.focus else { return };
+        let previous = self.snapshot(field);
         let mut cursor = std::mem::take(&mut self.field);
         let changed = self.buffer(field).is_some_and(|text| {
             if back {
@@ -1074,7 +1491,7 @@ impl Notes {
         });
         self.field = cursor;
         if changed {
-            self.edited(field, now);
+            self.edited(field, previous, now);
         }
     }
 
@@ -1082,25 +1499,37 @@ impl Notes {
         match field {
             Field::Body => Some(&mut self.book.notes.get_mut(self.selected?)?.text),
             Field::Group => Some(&mut self.group_name),
-            Field::Search => Some(&mut self.search),
             Field::Reminder => Some(&mut self.reminder),
+            Field::Search => Some(&mut self.search),
+            Field::Title if self.editor.title_seed.is_some() => self.editor.title_seed.as_mut(),
+            Field::Title => Some(&mut self.book.notes.get_mut(self.selected?)?.title),
         }
     }
 
-    fn edited(&mut self, field: Field, now: f64) {
+    fn edited(&mut self, field: Field, previous: Option<Edit>, now: f64) {
         self.error = None;
         self.editor.at_wrap_end = false;
         self.editor.follow_caret = true;
         match field {
-            Field::Body => {
+            Field::Body | Field::Title => {
+                if let Some(previous) = previous
+                    && let Some(history) = self.editor.history(field)
+                {
+                    history.record(previous);
+                }
                 if let Some(index) = self.selected {
+                    if let Some(title) = self.editor.title_seed.take() {
+                        self.book.notes[index].title = title;
+                    }
                     self.book.notes[index].modified = unix_now();
                 }
                 if !self.search.is_empty() {
                     self.search.zeroize();
                     self.filter(now);
                 }
-                self.editor.layout_revision = self.editor.layout_revision.wrapping_add(1);
+                if field == Field::Body {
+                    self.editor.layout_revision = self.editor.layout_revision.wrapping_add(1);
+                }
                 self.changed(now);
             }
             Field::Search => self.filter(now),

@@ -1125,6 +1125,8 @@
   "notes.limit": "한도에 도달해 추가할 수 없습니다.",
   "notes.loading": "메모 여는 중…",
   "notes.openError": "메모를 열 수 없습니다. 다시 시도하세요.",
+  "notes.title": "제목",
+  "notes.conflict": "파일이 변경되었습니다. 다시 시도하면 백업 후 편집 내용을 저장합니다.",
   "notes.saveError": "저장 실패. 닫기 전에 다시 시도하세요.",
   "notes.due": "메모 알림 시간입니다. 클릭하여 여세요.",
   "nav.aiUsage": "AI 구독",

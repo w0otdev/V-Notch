@@ -1125,6 +1125,8 @@
   "notes.limit": "Limit erreicht. Nichts hinzugefügt.",
   "notes.loading": "Notizen werden geöffnet…",
   "notes.openError": "Notizen konnten nicht geöffnet werden. Erneut versuchen.",
+  "notes.title": "Titel",
+  "notes.conflict": "Datei geändert. Erneut versuchen sichert die Datei und speichert Änderungen.",
   "notes.saveError": "Nicht gespeichert. Erneut versuchen.",
   "notes.due": "Erinnerung fällig. Zum Öffnen klicken.",
   "nav.aiUsage": "KI-Abonnements",

@@ -28,7 +28,8 @@ const RIGHT: f64 = 282.;
 const LIST: Rect = [LEFT, 104., 234., 208.];
 const GROUPS: Rect = [LEFT, 72., 204., 24.];
 const EDITOR: Rect = [RIGHT, 76., 302., 236.];
-const TEXT: Rect = [296., 89., 274., 209.];
+const TITLE: Rect = [RIGHT, EDITOR[1], EDITOR[2], GROUPS[3]];
+const TEXT: Rect = [296., 89. + TITLE[3], 274., 209. - TITLE[3]];
 const ROW: f64 = 52.;
 const LINE: f64 = 19.;
 const TITLE_SIZE: f32 = 17.;
@@ -184,7 +185,7 @@ mod tests {
             },
         };
         page.draw(target, (&view, &locale), 4.)?;
-        assert_eq!(page.hit((310., 94.)), Some(Hit::Field(Field::Body)));
+        assert_eq!(page.hit((310., 94.)), Some(Hit::Field(Field::Title)));
         assert_eq!(page.hit((238., 50.)), Some(Hit::New));
         assert!(!page.font.has_cached_label("Tiêu đề", TITLE_SIZE));
         assert!(!page.font.has_cached_label("Tiêu đề", 13.));
@@ -270,6 +271,9 @@ fn text_rect(notes: &Notes) -> Rect {
     let mut rect = TEXT;
     if notes.error.is_some() || notes.persistence.failed {
         rect[3] -= 28.;
+        if notes.persistence.conflict {
+            rect[3] -= LINE * 2.;
+        }
     }
     rect
 }
@@ -380,7 +384,17 @@ impl View {
     }
 
     pub fn sync(&mut self, notes: &mut Notes, locale: &LocaleService, now: f64) -> Result<()> {
-        let all = locale.get("notes.all");
+        let mut all = locale.get("notes.all");
+        while notes
+            .book
+            .groups
+            .iter()
+            .any(|group| group.to_lowercase() == all.to_lowercase())
+        {
+            all.insert(0, '*');
+        }
+        notes.untitled_label = locale.get("notes.untitled");
+
         if self.revision != Some(notes.editor.layout_revision) {
             self.wrap_body(notes.body())?;
             self.revision = Some(notes.editor.layout_revision);
@@ -859,8 +873,16 @@ impl Panel<'_, '_> {
         let note = &self.notes.book.notes[index];
         let mut lines = note.text.lines().map(str::trim).filter(|s| !s.is_empty());
         let fallback = self.locale.get("notes.untitled");
-        let title = lines.next().unwrap_or(&fallback);
-        let excerpt = lines.next().unwrap_or_default();
+        let title = if note.title.trim().is_empty() {
+            lines.next().unwrap_or(&fallback)
+        } else {
+            note.display_title(&fallback)
+        };
+        let excerpt = if note.title.trim().is_empty() {
+            lines.next().unwrap_or_default()
+        } else {
+            note.excerpt()
+        };
         let time = timestamp(note.modified, false);
         let width = self.canvas.font.label(&time, 11.)?.advance / self.canvas.target.scale;
         let left = LIST[0] + 14.;
@@ -908,6 +930,7 @@ impl Panel<'_, '_> {
             self.body_lines(rows, current)?;
         }
         self.canvas.target.opacity = opacity * (0.35 + 0.65 * notes.footer_reveal.value(self.now));
+        self.input(Field::Title, TITLE, "notes.title")?;
         self.status()?;
         self.canvas.target.opacity = opacity;
         Ok(())
@@ -963,11 +986,24 @@ impl Panel<'_, '_> {
 
     fn status(&mut self) -> Result<()> {
         if self.notes.persistence.failed {
-            self.canvas.left(
-                &self.locale.get("notes.saveError"),
-                (TEXT[0], 294., 240.),
-                (11.5, DELETE),
-            )?;
+            let key = if self.notes.persistence.conflict {
+                "notes.conflict"
+            } else {
+                "notes.saveError"
+            };
+            let message = self.locale.get(key);
+            let lines = if self.notes.persistence.conflict {
+                self.canvas.font.private_lines(&message, 11.5, 240.)?
+            } else {
+                vec![message.as_str()]
+            };
+            for (index, line) in lines.into_iter().rev().take(3).enumerate() {
+                self.canvas.left(
+                    line,
+                    (TEXT[0], 294. - LINE * layout_count(index), 240.),
+                    (11.5, DELETE),
+                )?;
+            }
             self.button([546., 282., 24., 24.], Hit::Retry, RETRY)?;
         } else if let Some(key) = self.notes.error {
             self.canvas.left(

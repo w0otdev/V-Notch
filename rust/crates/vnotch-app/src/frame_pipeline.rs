@@ -201,7 +201,11 @@ pub(super) fn prepare_frame(window: &mut Preview, now: f64) -> Result<Frame> {
     let greeting = window.startup.animation.as_ref().is_some_and(|startup| {
         startup.apply(&mut frame, (&window.view.settings, window.view.island), now)
     });
-    if !greeting && (window.present_quotas(now)? || window.present_note_reminder(now)?) {
+    if !greeting
+        && (window.present_quotas(now)?
+            || window.present_note_reminder(now)?
+            || window.present_deferred_notification(now)?)
+    {
         frame = window.view.frame(now);
     }
     apply_frame_overlays(window, &mut frame, now);

@@ -1125,6 +1125,8 @@
   "notes.limit": "Limite raggiunto. Nessuna aggiunta.",
   "notes.loading": "Apertura note…",
   "notes.openError": "Impossibile aprire le note. Riprova.",
+  "notes.title": "Titolo",
+  "notes.conflict": "File modificato. Riprova crea una copia e salva le modifiche.",
   "notes.saveError": "Salvataggio fallito. Riprova.",
   "notes.due": "Promemoria scaduto. Fai clic per aprire la nota.",
   "nav.aiUsage": "Abbonamenti IA",

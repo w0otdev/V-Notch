@@ -1125,6 +1125,8 @@
   "notes.limit": "Limiet bereikt. Niets toegevoegd.",
   "notes.loading": "Notities openen…",
   "notes.openError": "Kan notities niet openen. Probeer het opnieuw.",
+  "notes.title": "Titel",
+  "notes.conflict": "Bestand gewijzigd. Opnieuw proberen maakt een kopie en slaat je wijzigingen op.",
   "notes.saveError": "Niet opgeslagen. Probeer opnieuw.",
   "notes.due": "Het is tijd. Klik om de notitie te openen.",
   "nav.aiUsage": "AI-abonnementen",

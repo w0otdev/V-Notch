@@ -7,16 +7,25 @@ use crate::Result;
 use crate::notes::{Field, Hit};
 use crate::text_field::{Modifiers, TextMove};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    VK_A, VK_BACK, VK_C, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F, VK_HOME, VK_LEFT,
-    VK_N, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_V, VK_X,
+    VK_A, VK_BACK, VK_C, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F, VK_F2, VK_HOME,
+    VK_LEFT, VK_N, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_V,
+    VK_X, VK_Y, VK_Z,
 };
 use zeroize::Zeroizing;
 
 impl PageKeyboard<'_> {
     pub(super) fn press_note(&mut self, hit: Hit, point: (f64, f64), now: f64) {
         self.view.notes.press(hit, now);
-        if let Hit::Field(_) = hit {
+        if let Hit::Field(field) = hit {
+            let entering = self.view.notes.focus != Some(field);
             self.view.notes.activate(hit, now);
+            if self.view.notes.focus != Some(field)
+                || (entering
+                    && field == Field::Title
+                    && !self.view.notes.selected_text().is_empty())
+            {
+                return;
+            }
             self.move_note_selection(point, keyboard_win32::modifiers().shift, now);
             if self.page_input.double_click {
                 self.view.notes.select_word(now);
@@ -105,6 +114,15 @@ impl PageKeyboard<'_> {
             return self.tab_note_dialog(reverse);
         }
         let field = self.view.notes.focus;
+        if matches!(
+            (field, reverse),
+            (Some(Field::Title), false) | (Some(Field::Body), true)
+        ) {
+            let next = if reverse { Field::Title } else { Field::Body };
+            self.page_input.keyboard_focus = None;
+            self.view.notes.activate(Hit::Field(next), now);
+            return true;
+        }
         let slot = self.renderer.notes_page().and_then(|page| {
             page.buttons.iter().position(|(_, hit)| {
                 field.map_or(*hit == Hit::Cancel, |field| *hit == Hit::Field(field))
@@ -161,6 +179,15 @@ impl PageKeyboard<'_> {
 
     fn note_keydown(&mut self, key: u16, repeated: bool, now: f64) -> Result<Option<bool>> {
         let mods = keyboard_win32::modifiers();
+        if key == VK_F2
+            && self.view.notes.selected.is_some()
+            && !self.view.notes.confirming
+            && self.view.notes.focus != Some(Field::Group)
+        {
+            self.page_input.keyboard_focus = None;
+            self.view.notes.activate(Hit::Field(Field::Title), now);
+            return Ok(Some(true));
+        }
         if mods.control && matches!(key, VK_N | VK_F) && !self.view.notes.confirming {
             self.note_shortcut(key, now);
             return Ok(Some(true));
@@ -198,6 +225,11 @@ impl PageKeyboard<'_> {
     fn note_edit_key(&mut self, key: u16, mods: Modifiers, now: f64) -> Result<Option<bool>> {
         if mods.control && key == VK_A {
             self.view.notes.select_all(now);
+        } else if mods.control
+            && matches!(key, VK_Z | VK_Y)
+            && matches!(self.view.notes.focus, Some(Field::Body | Field::Title))
+        {
+            self.view.notes.history_step(key == VK_Y || mods.shift, now);
         } else if key == VK_RETURN {
             self.note_enter(now);
         } else if matches!(key, VK_DELETE | VK_BACK) {
@@ -213,9 +245,10 @@ impl PageKeyboard<'_> {
     fn note_enter(&mut self, now: f64) {
         let notes = &mut self.view.notes;
         match notes.focus {
+            Some(Field::Reminder) => notes.activate(Hit::Remind, now),
             Some(Field::Body) => notes.insert("\n", now),
             Some(Field::Group) => notes.activate(Hit::Confirm, now),
-            Some(Field::Reminder) => notes.activate(Hit::Remind, now),
+            Some(Field::Title) => notes.activate(Hit::Field(Field::Body), now),
             Some(Field::Search) => {
                 if let Some(&index) = notes.visible.first() {
                     notes.activate(Hit::Row(index), now);

@@ -1125,6 +1125,8 @@
   "notes.limit": "Limit reached. Input was not added.",
   "notes.loading": "Opening notes…",
   "notes.openError": "Couldn’t open notes. Try again.",
+  "notes.title": "Title",
+  "notes.conflict": "File changed. Retry backs it up and saves your edits.",
   "notes.saveError": "Not saved. Retry before closing.",
   "notes.due": "A note is due. Click to open it.",
   "nav.aiUsage": "AI Subscriptions",

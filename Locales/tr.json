@@ -1125,6 +1125,8 @@
   "notes.limit": "Sınıra ulaşıldı. Girdi eklenmedi.",
   "notes.loading": "Notlar açılıyor…",
   "notes.openError": "Notlar açılamadı. Yeniden deneyin.",
+  "notes.title": "Başlık",
+  "notes.conflict": "Dosya değişti. Yeniden denemek dosyayı yedekler ve düzenlemeleri kaydeder.",
   "notes.saveError": "Kaydedilmedi. Yeniden deneyin.",
   "notes.due": "Hatırlatma zamanı. Notu açmak için tıklayın.",
   "nav.aiUsage": "AI Abonelikleri",

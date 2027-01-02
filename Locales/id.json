@@ -1125,6 +1125,8 @@
   "notes.limit": "Batas tercapai. Masukan ditolak.",
   "notes.loading": "Membuka catatan…",
   "notes.openError": "Catatan gagal dibuka. Coba lagi.",
+  "notes.title": "Judul",
+  "notes.conflict": "File berubah. Coba lagi untuk mencadangkan file dan menyimpan perubahan.",
   "notes.saveError": "Belum disimpan. Coba lagi sebelum keluar.",
   "notes.due": "Waktunya pengingat. Klik untuk membuka catatan.",
   "nav.aiUsage": "Langganan AI",

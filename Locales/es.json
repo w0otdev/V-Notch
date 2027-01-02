@@ -1125,6 +1125,8 @@
   "notes.limit": "Límite alcanzado. No se añadió nada.",
   "notes.loading": "Abriendo notas…",
   "notes.openError": "No se pudieron abrir las notas. Inténtalo de nuevo.",
+  "notes.title": "Título",
+  "notes.conflict": "El archivo cambió. Reintentar crea una copia y guarda tus cambios.",
   "notes.saveError": "Sin guardar. Reintenta antes de cerrar.",
   "notes.due": "Tienes un recordatorio. Haz clic para abrir la nota.",
   "nav.aiUsage": "Suscripciones de IA",
